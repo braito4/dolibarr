@@ -102,7 +102,7 @@ class SupplierOrders extends DolibarrApi
 		$agenda = new AgendaEvents();
 		$scope = "(t.elementtype:=:'order_supplier') and (t.fk_element:=:".((int) $order->id).") and (t.fk_soc:=:".((int) $order->socid).")";
 		$fields = 'id,datep,email_msgid,email_subject';
-		$sent = $agenda->index('t.datep,t.id', 'DESC', 1, 0, '', $scope." and (t.code:=:'AC_ORDER_SUPPLIER_SENTBYMAIL')", $fields, true);
+		$sent = $agenda->index('t.datep,t.id', 'DESC', 1, 0, '', $scope, $fields, true, 0, 'outgoing');
 		$latest = $sent['data'][0] ?? null;
 		$result = array('order_id' => (int) $order->id, 'sent_count' => (int) $sent['pagination']['total'],
 			'last_sent' => $latest, 'reply_status' => 'no_recorded_send', 'reply' => null);
@@ -110,8 +110,7 @@ class SupplierOrders extends DolibarrApi
 			return $result;
 		}
 		$result['last_sent_at'] = gmdate('c', (int) $latest->datep);
-		$incoming = $scope." and (t.code:=:'AC_EMAIL_IN')";
-		$parent = $agenda->index('t.datep,t.id', 'DESC', 1, 0, '', $incoming.' and (t.fk_parent:=:'.((int) $latest->id).')', $fields);
+		$parent = $agenda->index('t.datep,t.id', 'DESC', 1, 0, '', $scope.' and (t.fk_parent:=:'.((int) $latest->id).')', $fields, false, 0, 'incoming');
 		if ($parent) {
 			$result['reply_status'] = 'direct_reply';
 			$result['reply'] = $parent[0];
@@ -120,7 +119,7 @@ class SupplierOrders extends DolibarrApi
 		$mid = trim($latest->email_msgid ?? '', '<>');
 		if ($mid !== '') {
 			$hash = hash('sha256', $mid);
-			$matches = $agenda->index('t.datep,t.id', 'DESC', 1, 0, '', $incoming." and (t.email_in_reply_to:is:NULL) and (t.extraparams:like:'%".$hash."%')", $fields.',extraparams');
+			$matches = $agenda->index('t.datep,t.id', 'DESC', 1, 0, '', $scope." and (t.email_in_reply_to:is:NULL) and (t.extraparams:like:'%".$hash."%')", $fields.',extraparams', false, 0, 'incoming');
 			if ($matches && ($matches[0]->extraparams['reply_parent_sha256'] ?? '') === $hash) {
 				unset($matches[0]->extraparams);
 				$result['reply_status'] = 'direct_reply';
@@ -128,7 +127,7 @@ class SupplierOrders extends DolibarrApi
 				return $result;
 			}
 		}
-		$received = $agenda->index('t.datep,t.id', 'DESC', 1, 0, '', $incoming, $fields.',extraparams,email_in_reply_to,fk_parent');
+		$received = $agenda->index('t.datep,t.id', 'DESC', 1, 0, '', $scope, $fields.',extraparams,email_in_reply_to,fk_parent', false, 0, 'incoming');
 		$result['reply_status'] = 'no_recorded_reply';
 		if ($received && [(int) $received[0]->datep, (int) $received[0]->id] > [(int) $latest->datep, (int) $latest->id]) {
 			$result['reply_status'] = 'subsequent_email_unverified';

@@ -2957,11 +2957,11 @@ if ($id > 0 && $action != 'create') {
 		}
 
 		//mail information
-		if (!empty($object->email_msgid)) {
+		if ($object->is_email) {
 			print '<tr><td>'.$langs->trans('MailTopic').'</td>';
 			print '<td>'.dol_escape_htmltag($object->email_subject);
 			if ($object->elementtype === 'order_supplier' && !$user->socid && $user->hasRight('fournisseur', 'commande', 'commander')
-				&& in_array($object->code, array('AC_EMAIL_IN', 'AC_ORDER_SUPPLIER_SENTBYMAIL'), true)) {
+				&& in_array($object->email_direction, array('incoming', 'outgoing'), true)) {
 				require_once DOL_DOCUMENT_ROOT.'/fourn/class/fournisseur.commande.class.php';
 				$order = new CommandeFournisseur($db);
 				if ($order->fetch($object->elementid) > 0

@@ -300,10 +300,11 @@ class ApiSupplierOrderHeaderUpdateTest extends CommonClassTest
 		$args = $this->message();
 		$args['reply_to_event_id'] = 12;
 		$this->service->reply = (object) array('elementid' => 42, 'elementtype' => 'order_supplier',
-			'code' => 'AC_ORDER_SUPPLIER_SENTBYMAIL', 'email_msgid' => 'previous@example.org');
+			'code' => 'AC_ORDER_SUPPLIER_SENTBYMAIL', 'email_direction' => 'outgoing', 'email_msgid' => 'previous@example.org');
 		$prepared = $this->service->prepare($this->order, $this->actor, $args);
 		$this->assertSame('<previous@example.org>', $prepared['preview']['in_reply_to']);
 		$this->service->reply->code = 'AC_EMAIL_IN';
+		$this->service->reply->email_direction = 'incoming';
 		$this->service->reply->socid = $this->order->socid;
 		$this->service->reply->email_msgid = '<hotel-reply@example.org>';
 		$this->service->reply->email_reply_to = '"Hotel, Reservations" <reservations@example.org>';

@@ -92,7 +92,7 @@ class ToolApiBridge extends McpTool
 		'project_tasks' => array('project'),
 		'project' => array('project'),
 		'project_tasks_timespent' => array('project'),
-		'agendaevents' => array('thirdparty', 'project'),
+		'agendaevents' => array('thirdparty', 'project', 'commercial'),
 		'interventions' => array('project', 'commercial'),
 		'contracts' => array('commercial', 'billing'),
 		'members' => array('thirdparty', 'billing'),
@@ -1085,18 +1085,19 @@ class ToolApiBridge extends McpTool
 		];
 
 		$this->enrichments['agendaevents'] = [
-			'label' => 'agenda / calendar events (meetings, calls)',
+			'label' => 'agenda events, email correspondence, meetings and calls',
 			'methods' => [
 				'index' => [
-					'default_properties' => 'id,ref,label,type_code,datep,datef,fulldayevent,percentage,fk_soc,userownerid',
-					'description' => "Default sortfield is t.id — pass sortfield 't.datep' with sortorder 'ASC' for chronological order. Nature in type_code (AC_RDV=meeting, AC_TEL=phone call, AC_EMAIL=email, AC_OTH=other, AC_OTH_AUTO=automatic log). percentage: -1 = plain event, 0-99 = to-do in progress, 100 = done. Dates are unix timestamps: datep (start), datef (end). Upcoming events: sqlfilters \"(t.datep:>=:'YYYY-MM-DD')\". Other useful fields: t.label, t.fk_soc, t.fk_element/t.elementtype (linked business object).",
+					'default_properties' => 'id,ref,label,type_code,code,is_email,email_direction,email_subject,datep,datef,fulldayevent,percentage,fk_soc,socid,elementtype,elementid,userownerid',
+					'description' => "Read the Agenda for recorded correspondence. is_email identifies emails even among automatic events. Use email_direction to filter; unknown means an email with no recorded direction. Get the event by id to read the stored message. Filter a supplier order by both t.elementtype='order_supplier' and t.fk_element. Sort by t.datep,t.id for chronology. Dates datep/datef are Unix timestamps. Filter upcoming events with sqlfilters \"(t.datep:>=:'YYYY-MM-DD')\". AC_RDV is a meeting and AC_TEL is a phone call. Percentage -1 is a plain event, 0-99 an unfinished task, 100 done.",
 					'params' => [
+						'email_direction' => "Use 'any' for all recorded emails, 'incoming' for received, 'outgoing' for sent, or 'unknown'. Omit for all agenda events.",
 						'user_ids' => "Comma-separated user rowids to restrict to events owned by these users (e.g. '1,3').",
 						'pagination_data' => "Set to true to get {data, pagination:{total,page,page_count,limit}}."
 					]
 				],
 				'get' => [
-					'description' => "One event with its type, start/end dates, owner, linked third party/contact and note."
+					'description' => "One event with its dates, owner, linked record and note. For email, read email_direction, email_subject, email_from, email_to, note_private (stored content) and available thread headers."
 				]
 			]
 		];

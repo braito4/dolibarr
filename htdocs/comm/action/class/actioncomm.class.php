@@ -344,6 +344,12 @@ class ActionComm extends CommonObject
 	 */
 	public $email_msgid;
 
+	/** @var bool Whether the stored event records an email message */
+	public $is_email = false;
+
+	/** @var ?string Recorded email direction (incoming, outgoing, unknown), or null for other events */
+	public $email_direction;
+
 	/**
 	 * @var string Email from
 	 */
@@ -761,7 +767,7 @@ class ActionComm extends CommonObject
 			$this->email_in_reply_to = CMailFile::normalizeMessageId($this->email_in_reply_to);
 			$this->email_references = CMailFile::normalizeReferences($this->email_references);
 		}
-		if ($this->elementtype === 'order_supplier' && in_array($this->code, array('AC_EMAIL_IN', 'AC_ORDER_SUPPLIER_SENTBYMAIL'), true)) {
+		if ($this->elementtype === 'order_supplier' && (in_array($code, array('AC_EMAIL_IN', 'AC_EMAIL', 'AC_ORDER_SUPPLIER_SENTBYMAIL'), true) || $this->type_code === 'AC_EMAIL_IN')) {
 			$this->fk_parent = $this->findOrderEmailParent((int) $conf->entity);
 		}
 		$sql .= ((int) $this->fk_parent).", ";
@@ -958,6 +964,35 @@ class ActionComm extends CommonObject
 	}
 
 	/**
+	 * Classify existing agenda rows for both reads and filtering before pagination.
+	 * The dictionary type (alias c) and the event/trigger code are separate fields.
+	 *
+	 * @param  'a'|'t' $alias Internal SQL alias for the actioncomm table
+	 * @return string SQL expression returning incoming, outgoing, unknown or NULL
+	 */
+	public static function getEmailDirectionSql($alias)
+	{
+		$code = "COALESCE(".$alias.".code, '')";
+		$generic = "('', 'AC_OTH', 'AC_OTH_AUTO')";
+		$from = $alias.".email_from LIKE '%@%'";
+		$to = $alias.".email_to LIKE '%@%'";
+		$messageId = $alias.".email_msgid LIKE '%@%'";
+		$withId = "(".$messageId." AND (".$from." OR ".$to."))";
+
+		return "(CASE"
+			." WHEN ".$code." = 'AC_EMAIL_IN' THEN 'incoming'"
+			." WHEN ".$code." LIKE 'AC!_%!_SENTBYMAIL' ESCAPE '!' OR ".$code." = 'AC_EMAILING' THEN 'outgoing'"
+			." WHEN ".$code." IN ".$generic." AND c.code = 'AC_EMAIL_IN' THEN 'incoming'"
+			." WHEN ".$code." IN ".$generic." AND c.code = 'AC_EMAILING' THEN 'outgoing'"
+			." WHEN ".$code." = 'AC_EMAIL' AND c.code = 'AC_OTH_AUTO' THEN 'outgoing'" // Collector's Sent folder and automatic reminders.
+			." WHEN (".$code." = 'AC_EMAIL' OR (".$code." IN ".$generic." AND c.code = 'AC_EMAIL'))"
+			." AND (".$alias.".percent = 100 OR ".$withId.") THEN 'outgoing'" // An unfinished manual task alone is not a send.
+			." WHEN ".$code." IN ".$generic." AND COALESCE(c.code, '') IN ".$generic
+			." AND (".$withId." OR (".$from." AND ".$to." AND COALESCE(".$alias.".email_subject, '') <> '')) THEN 'unknown'"
+			." ELSE NULL END)";
+	}
+
+	/**
 	 * Resolve a direct parent only within the same company, supplier and order.
 	 *
 	 * @param int $entity Entity of the new event
@@ -973,9 +1008,10 @@ class ActionComm extends CommonObject
 		}
 		$id = $this->db->escape(trim($parentId, '<>'));
 		$sql = "SELECT a.id, a.email_msgid, a.fk_element FROM ".MAIN_DB_PREFIX."actioncomm a";
+		$sql .= " LEFT JOIN ".MAIN_DB_PREFIX."c_actioncomm c ON c.id=a.fk_action";
 		$sql .= " INNER JOIN ".MAIN_DB_PREFIX."commande_fournisseur o ON o.rowid=a.fk_element AND o.entity=a.entity AND o.fk_soc=a.fk_soc";
 		$sql .= " WHERE a.entity=".((int) $entity)." AND a.elementtype='order_supplier' AND a.fk_soc=".((int) $this->socid);
-		$sql .= " AND a.code IN ('AC_EMAIL_IN','AC_ORDER_SUPPLIER_SENTBYMAIL') AND a.email_msgid IN ('".$id."','<".$id.">')";
+		$sql .= " AND a.email_msgid IN ('".$id."','<".$id.">') AND ".self::getEmailDirectionSql('a')." IN ('incoming','outgoing')";
 		if (!$identifyOrder) {
 			$sql .= " AND a.fk_element=".((int) $this->elementid);
 		}
@@ -1011,8 +1047,9 @@ class ActionComm extends CommonObject
 		require_once DOL_DOCUMENT_ROOT.'/core/class/CMailFile.class.php';
 		if ((int) $event->elementid !== (int) $order->id || $event->elementtype !== 'order_supplier'
 			|| (isset($event->entity, $order->entity) && (int) $event->entity !== (int) $order->entity)
-			|| !in_array($event->code, array('AC_ORDER_SUPPLIER_SENTBYMAIL', 'AC_EMAIL_IN'), true)
-			|| ($event->code === 'AC_EMAIL_IN' && (empty($event->socid) || (int) $event->socid !== (int) $order->socid))) {
+			|| !in_array($event->email_direction ?? null, array('outgoing', 'incoming'), true)
+			|| (!empty($event->socid) && (int) $event->socid !== (int) $order->socid)
+			|| ($event->email_direction === 'incoming' && empty($event->socid))) {
 			return null;
 		}
 		$parent = CMailFile::normalizeMessageId($event->email_msgid ?? '');
@@ -1023,7 +1060,7 @@ class ActionComm extends CommonObject
 		if ($refs === '') {
 			$refs = CMailFile::normalizeMessageId($event->email_in_reply_to ?? '');
 		}
-		$addresses = $event->code === 'AC_EMAIL_IN' ? (($event->email_reply_to ?? '') ?: ($event->email_from ?? '')) : ($event->email_to ?? '');
+		$addresses = $event->email_direction === 'incoming' ? (($event->email_reply_to ?? '') ?: ($event->email_from ?? '')) : ($event->email_to ?? '');
 		return array('in_reply_to' => $parent, 'references' => CMailFile::normalizeReferences(trim($refs.' '.$parent)),
 			'subject' => (string) ($event->email_subject ?? ''), 'to' => self::emailMailboxes($addresses));
 	}
@@ -1079,6 +1116,7 @@ class ActionComm extends CommonObject
 		$sql .= " a.datec,";
 		$sql .= " a.tms as datem,";
 		$sql .= " a.code, a.label, a.note as note_private,";
+		$sql .= " ".self::getEmailDirectionSql('a')." as email_direction,";
 		$sql .= " a.fk_soc,";
 		$sql .= " a.fk_project,";
 		$sql .= " a.fk_user_author, a.fk_user_mod,";
@@ -1133,6 +1171,8 @@ class ActionComm extends CommonObject
 				$this->type_label = $obj->type_label;
 
 				$this->code = $obj->code;
+				$this->email_direction = $obj->email_direction;
+				$this->is_email = ($obj->email_direction !== null);
 				$this->label = $obj->label;
 				$this->datep = $this->db->jdate($obj->datep);
 				$this->datef = $this->db->jdate($obj->datep2);
