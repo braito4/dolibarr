@@ -2015,7 +2015,10 @@ class SupplierOrderMail
 		$previousContext = $order->context;
 		$fields = array('email_msgid' => $mail->msgid, 'email_subject' => $message['subject'],
 			'email_from' => $mail->addr_from, 'email_reply_to' => $mail->reply_to, 'email_to' => $mail->addr_to, 'email_tocc' => $mail->addr_cc, 'email_tobcc' => $mail->addr_bcc);
+		$previousFields = get_object_vars($order);
 		foreach ($fields as $key => $value) {
+			// The native Agenda trigger reads the mail headers from the business object.
+			$order->$key = $value;
 			$order->context[$key] = $value;
 		}
 		$this->db->begin();
@@ -2034,6 +2037,13 @@ class SupplierOrderMail
 			return false;
 		} finally {
 			$order->context = $previousContext;
+			foreach ($fields as $key => $value) {
+				if (array_key_exists($key, $previousFields)) {
+					$order->$key = $previousFields[$key];
+				} else {
+					unset($order->$key);
+				}
+			}
 		}
 	}
 }
