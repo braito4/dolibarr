@@ -49,6 +49,25 @@ $conf->global->MAIN_DISABLE_ALL_MAILS = 1;
  */
 class CMailFileTest extends CommonClassTest
 {
+	/** @return void */
+	public function testReplyHeadersPreserveMessageIdentifiers()
+	{
+		global $conf;
+		$original = $conf->global->MAIN_MAIL_SENDMODE_STANDARD ?? null;
+		$conf->global->MAIN_MAIL_SENDMODE_STANDARD = 'mail';
+		try {
+			foreach (array('parent@example.test', '<parent@example.test>') as $parent) {
+				$mail = new CMailFile('Reply', 'hotel@example.test', 'agency@example.test', 'Body', array(), array(), array(), '', '', 0, 0,
+					'', '', 'sord42', '', 'standard', '', '', $parent, "<root@example.test>\r\n <parent@example.test>");
+				$headers = $mail->write_smtpheaders();
+				$this->assertMatchesRegularExpression('/^In-Reply-To: <parent@example\.test>\r?$/m', $headers);
+				$this->assertMatchesRegularExpression('/^References: <root@example\.test> <parent@example\.test>\r?$/m', $headers);
+			}
+		} finally {
+			$conf->global->MAIN_MAIL_SENDMODE_STANDARD = $original;
+		}
+	}
+
 	/**
 	 * testCMailFileText
 	 *

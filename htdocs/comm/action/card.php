@@ -2959,7 +2959,28 @@ if ($id > 0 && $action != 'create') {
 		//mail information
 		if (!empty($object->email_msgid)) {
 			print '<tr><td>'.$langs->trans('MailTopic').'</td>';
-			print '<td>'.dol_escape_htmltag($object->email_subject).'</td></tr>';
+			print '<td>'.dol_escape_htmltag($object->email_subject);
+			if ($object->elementtype === 'order_supplier' && !$user->socid && $user->hasRight('fournisseur', 'commande', 'commander')
+				&& in_array($object->code, array('AC_EMAIL_IN', 'AC_ORDER_SUPPLIER_SENTBYMAIL'), true)) {
+				require_once DOL_DOCUMENT_ROOT.'/fourn/class/fournisseur.commande.class.php';
+				$order = new CommandeFournisseur($db);
+				if ($order->fetch($object->elementid) > 0
+					&& (in_array((int) $order->status, array(CommandeFournisseur::STATUS_ACCEPTED, 3, 4, 5), true) || getDolGlobalString('SUPPLIER_ORDER_SENDBYEMAIL_FOR_ALL_STATUS'))
+					&& restrictedArea($user, 'fournisseur', $order, 'commande_fournisseur', 'commande', 'fk_soc', 'rowid', 0, 1)
+					&& ActionComm::getSupplierOrderReplyContext($object, $order)) {
+					$url = DOL_URL_ROOT.'/fourn/commande/card.php?id='.((int) $order->id).'&action=presend&mode=init&reply_to_event_id='.((int) $object->id).'#formmailbeforetitle';
+					print ' '.dolGetButtonAction('', $langs->trans('ReplyToThisEmail'), 'email', $url, '');
+				}
+			}
+			print '</td></tr>';
+			if ($object->fk_parent && $object->email_in_reply_to) {
+				$parentEmail = new ActionComm($db);
+				if ($parentEmail->fetch($object->fk_parent) > 0
+					&& ($user->hasRight('agenda', 'allactions', 'read') || $parentEmail->userownerid == $user->id)
+					&& restrictedArea($user, 'agenda', $parentEmail, 'actioncomm&societe', 'myactions|allactions', 'fk_soc', 'id', 0, 1)) {
+					print '<tr><td>'.$langs->trans('InReplyToEmail').'</td><td>'.$parentEmail->getNomUrl(1).' '.dol_escape_htmltag($parentEmail->email_subject).'</td></tr>';
+				}
+			}
 			print '<tr><td>'.$langs->trans('MailFrom').'</td>';
 			print '<td>'.dol_escape_htmltag($object->email_from).'</td></tr>';
 			print '<tr><td>'.$langs->trans('MailTo').'</td>';

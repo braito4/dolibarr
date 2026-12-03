@@ -1646,7 +1646,7 @@ class SMTPs
 		if ($references) {
 			// List of message ids:
 			// Example "References: <id1@domain2.com> <id2@domain.com>
-			$_header .= "References: ".implode(' ', $references)."\r\n";
+			$_header .= "References: ".wordwrap(implode(' ', $references), 76, "\r\n ")."\r\n";
 		}
 
 		return $_header;

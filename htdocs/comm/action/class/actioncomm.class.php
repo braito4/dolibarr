@@ -354,6 +354,15 @@ class ActionComm extends CommonObject
 	 */
 	public $email_reply_to;
 
+	/** @var string Direct parent Message-ID */
+	public $email_in_reply_to;
+
+	/** @var string Ordered message identifiers of the email conversation */
+	public $email_references;
+
+	/** @var int Parent agenda event, when identified in this order */
+	public $fk_parent = 0;
+
 	/**
 	 * @var string Email sender
 	 */
@@ -464,6 +473,8 @@ class ActionComm extends CommonObject
 		"durationa" => array("type" => "double", "label" => "Durationa", "enabled" => "1", 'position' => 135, 'notnull' => 0, "visible" => "0",),
 		"fk_element" => array("type" => "integer", "label" => "LinkedObject", "enabled" => "getDolGlobalString('AGENDA_SHOW_LINKED_OBJECT')", 'position' => 145, 'notnull' => 0, "visible" => "0", "css" => "maxwidth500 widthcentpercentminusxx",),
 		"elementtype" => array("type" => "varchar(255)", "label" => "Elementtype", "enabled" => "1", 'position' => 150, 'notnull' => 0, "visible" => "0",),
+		"email_in_reply_to" => array("type" => "varchar(257)", "label" => "In-Reply-To", "enabled" => "1", "visible" => "0"),
+		"email_references" => array("type" => "text", "label" => "References", "enabled" => "1", "visible" => "0"),
 		"email_msgid" => array("type" => "varchar(256)", "label" => "Emailmsgid", "enabled" => "1", 'position' => 155, 'notnull' => 0, "visible" => "0",),
 		"email_subject" => array("type" => "varchar(256)", "label" => "Emailsubject", "enabled" => "1", 'position' => 160, 'notnull' => 0, "visible" => "0",),
 		"email_from" => array("type" => "varchar(256)", "label" => "Emailfrom", "enabled" => "1", 'position' => 165, 'notnull' => 0, "visible" => "0",),
@@ -479,7 +490,7 @@ class ActionComm extends CommonObject
 		"extraparams" => array("type" => "varchar(255)", "label" => "Extraparams", "enabled" => "1", 'position' => 215, 'notnull' => 0, "visible" => "0",),
 		"calling_duration" => array("type" => "integer", "label" => "Callingduration", "enabled" => "1", 'position' => 220, 'notnull' => 0, "visible" => "0",),
 		"visibility" => array("type" => "varchar(12)", "label" => "Visibility", "enabled" => "1", 'position' => 225, 'notnull' => 0, "visible" => "0",),
-		"reply_to" => array("type" => "varchar(255)", "label" => "Replyto", "enabled" => "1", 'position' => 230, 'notnull' => 0, "visible" => "0",),
+		"reply_to" => array("type" => "text", "label" => "Replyto", "enabled" => "1", 'position' => 230, 'notnull' => 0, "visible" => "0",),
 		"num_vote" => array("type" => "integer", "label" => "Numvote", "enabled" => "1", 'position' => 235, 'notnull' => 0, "visible" => "0",),
 		"event_paid" => array("type" => "smallint(6)", "label" => "Eventpaid", "enabled" => "1", 'position' => 240, 'notnull' => 1, "visible" => "0",),
 		"status" => array("type" => "smallint(6)", "label" => "Status", "enabled" => "1", 'position' => 500, 'notnull' => 1, "visible" => "0",),
@@ -699,6 +710,7 @@ class ActionComm extends CommonObject
 		$sql .= "entity,";
 		$sql .= "extraparams,";
 		// Fields emails
+		$sql .= "fk_parent,reply_to,email_in_reply_to,email_references,";
 		$sql .= "email_msgid,";
 		$sql .= "email_from,";
 		$sql .= "email_sender,";
@@ -744,6 +756,18 @@ class ActionComm extends CommonObject
 		$sql .= ((int) $conf->entity).",";
 		$sql .= (!empty($extraparams) ? "'".$this->db->escape($extraparams)."'" : "null").", ";
 		// Fields emails
+		if ($this->email_in_reply_to || $this->email_references) {
+			require_once DOL_DOCUMENT_ROOT.'/core/class/CMailFile.class.php';
+			$this->email_in_reply_to = CMailFile::normalizeMessageId($this->email_in_reply_to);
+			$this->email_references = CMailFile::normalizeReferences($this->email_references);
+		}
+		if ($this->elementtype === 'order_supplier' && in_array($this->code, array('AC_EMAIL_IN', 'AC_ORDER_SUPPLIER_SENTBYMAIL'), true)) {
+			$this->fk_parent = $this->findOrderEmailParent((int) $conf->entity);
+		}
+		$sql .= ((int) $this->fk_parent).", ";
+		foreach (array($this->email_reply_to, $this->email_in_reply_to, $this->email_references) as $header) {
+			$sql .= ($header !== null && $header !== '' ? "'".$this->db->escape($header)."'" : "null").", ";
+		}
 		$sql .= (!empty($this->email_msgid) ? "'".$this->db->escape($this->email_msgid)."'" : "null").", ";
 		$sql .= (!empty($this->email_from) ? "'".$this->db->escape($this->email_from)."'" : "null").", ";
 		$sql .= (!empty($this->email_sender) ? "'".$this->db->escape($this->email_sender)."'" : "null").", ";
@@ -934,6 +958,89 @@ class ActionComm extends CommonObject
 	}
 
 	/**
+	 * Resolve a direct parent only within the same company, supplier and order.
+	 *
+	 * @param int $entity Entity of the new event
+	 * @param bool $identifyOrder Also identify the order of an incoming email matched to a known supplier
+	 * @return int Parent event ID, zero for an unknown or ambiguous parent
+	 */
+	public function findOrderEmailParent($entity, $identifyOrder = false)
+	{
+		require_once DOL_DOCUMENT_ROOT.'/core/class/CMailFile.class.php';
+		$parentId = CMailFile::normalizeMessageId($this->email_in_reply_to);
+		if ($parentId === '' || !$this->socid || (!$identifyOrder && !$this->elementid)) {
+			return 0;
+		}
+		$id = $this->db->escape(trim($parentId, '<>'));
+		$sql = "SELECT a.id, a.email_msgid, a.fk_element FROM ".MAIN_DB_PREFIX."actioncomm a";
+		$sql .= " INNER JOIN ".MAIN_DB_PREFIX."commande_fournisseur o ON o.rowid=a.fk_element AND o.entity=a.entity AND o.fk_soc=a.fk_soc";
+		$sql .= " WHERE a.entity=".((int) $entity)." AND a.elementtype='order_supplier' AND a.fk_soc=".((int) $this->socid);
+		$sql .= " AND a.code IN ('AC_EMAIL_IN','AC_ORDER_SUPPLIER_SENTBYMAIL') AND a.email_msgid IN ('".$id."','<".$id.">')";
+		if (!$identifyOrder) {
+			$sql .= " AND a.fk_element=".((int) $this->elementid);
+		}
+		if ($this->fk_parent) {
+			$sql .= " AND a.id=".((int) $this->fk_parent);
+		}
+		$res = $this->db->query($sql);
+		$parent = null;
+		while ($res && ($row = $this->db->fetch_object($res))) {
+			if (CMailFile::normalizeMessageId($row->email_msgid) === $parentId) {
+				if ($parent) {
+					return 0;
+				}
+				$parent = $row;
+			}
+		}
+		if ($parent && $identifyOrder) {
+			$this->elementtype = 'order_supplier';
+			$this->elementid = (int) $parent->fk_element;
+		}
+		return $parent ? (int) $parent->id : 0;
+	}
+
+	/**
+	 * Build a reply to an already authorized Agenda email for a supplier order.
+	 *
+	 * @param object $event Authorized event
+	 * @param CommandeFournisseur $order Authorized order
+	 * @return array|null Thread, parent subject and suggested recipients
+	 */
+	public static function getSupplierOrderReplyContext($event, $order)
+	{
+		require_once DOL_DOCUMENT_ROOT.'/core/class/CMailFile.class.php';
+		if ((int) $event->elementid !== (int) $order->id || $event->elementtype !== 'order_supplier'
+			|| (isset($event->entity, $order->entity) && (int) $event->entity !== (int) $order->entity)
+			|| !in_array($event->code, array('AC_ORDER_SUPPLIER_SENTBYMAIL', 'AC_EMAIL_IN'), true)
+			|| ($event->code === 'AC_EMAIL_IN' && (empty($event->socid) || (int) $event->socid !== (int) $order->socid))) {
+			return null;
+		}
+		$parent = CMailFile::normalizeMessageId($event->email_msgid ?? '');
+		if ($parent === '') {
+			return null;
+		}
+		$refs = CMailFile::normalizeReferences($event->email_references ?? '');
+		if ($refs === '') {
+			$refs = CMailFile::normalizeMessageId($event->email_in_reply_to ?? '');
+		}
+		$addresses = $event->code === 'AC_EMAIL_IN' ? (($event->email_reply_to ?? '') ?: ($event->email_from ?? '')) : ($event->email_to ?? '');
+		$addresses = preg_replace("/\r?\n[ \t]+/", ' ', $addresses);
+		$to = array();
+		if ($addresses !== '' && !preg_match('/[\r\n\x00]/', $addresses)) {
+			foreach (preg_split('/,(?=(?:[^"]*"[^"]*")*[^"]*$)/', $addresses) as $mailbox) {
+				$address = preg_match('/<([^<>]+)>\s*$/D', $mailbox, $match) ? $match[1] : trim($mailbox);
+				if (!isValidEmail($address) || preg_match('/[<>";]/', $address)) {
+					$to = array();
+					break;
+				}
+				$to[] = $address;
+			}
+		}
+		return array('in_reply_to' => $parent, 'references' => CMailFile::normalizeReferences(trim($refs.' '.$parent)),
+			'subject' => (string) ($event->email_subject ?? ''), 'to' => array_values(array_unique($to)));
+	}
+
+	/**
 	 *  Load object from database
 	 *
 	 *  @param  int			$id     			Id of action to get
@@ -969,7 +1076,7 @@ class ActionComm extends CommonObject
 		$sql .= " a.fk_contact, a.percent as percentage,";
 		$sql .= " a.fk_element as elementid, a.elementtype,";
 		$sql .= " a.priority, a.fulldayevent, a.location, a.max_participants, a.transparency,";
-		$sql .= " a.email_msgid, a.email_subject, a.email_from, a.email_sender, a.email_to, a.email_tocc, a.email_tobcc, a.errors_to,";
+		$sql .= " a.fk_parent, a.reply_to AS email_reply_to, a.email_in_reply_to, a.email_references, a.email_msgid, a.email_subject, a.email_from, a.email_sender, a.email_to, a.email_tocc, a.email_tobcc, a.errors_to,";
 		$sql .= " a.recurid, a.recurrule, a.recurdateend,";
 		$sql .= " c.id as type_id, c.type as type_type, c.code as type_code, c.libelle as type_label, c.color as type_color, c.picto as type_picto,";
 		$sql .= " s.nom as socname,";
@@ -1078,6 +1185,10 @@ class ActionComm extends CommonObject
 				}
 
 				//email information
+				$this->fk_parent = (int) $obj->fk_parent;
+				$this->email_reply_to = $obj->email_reply_to;
+				$this->email_in_reply_to = $obj->email_in_reply_to;
+				$this->email_references = $obj->email_references;
 				$this->email_msgid = $obj->email_msgid;
 				$this->email_from = $obj->email_from;
 				$this->email_sender = $obj->email_sender;

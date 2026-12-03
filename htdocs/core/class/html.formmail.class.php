@@ -144,6 +144,9 @@ class FormMail extends Form
 	 *                 or a free email
 	 */
 	public $withtofree;
+
+	/** @var string[] Suggested addresses when replying to an Agenda email */
+	public $initialRecipients = array();
 	/**
 	 * @var int<0,1>|string[]
 	 */
@@ -855,7 +858,7 @@ class FormMail extends Form
 						$tmparray[$key] = dol_htmlentities($tmparray[$key], 0, 'UTF-8', true);
 					}
 					$withtoselected = GETPOST("receiveruser", 'array'); // Array of selected value
-					if (empty($withtoselected) && count($tmparray) == 1 && GETPOST('action', 'aZ09') == 'presend') {
+					if (empty($this->param['reply_to_event_id']) && empty($withtoselected) && count($tmparray) == 1 && GETPOST('action', 'aZ09') == 'presend') {
 						$withtoselected = array_keys($tmparray);
 					}
 					$out .= $form->multiselectarray("receiveruser", $tmparray, $withtoselected, 0, 0, 'inline-block minwidth500', 0, "");
@@ -904,7 +907,7 @@ class FormMail extends Form
 						$tmparray[$key] = dol_htmlentities($tmparray[$key], 0, 'UTF-8', true);
 					}
 					$withtoselected = GETPOST("receiverccuser", 'array'); // Array of selected value
-					if (empty($withtoselected) && count($tmparray) == 1 && GETPOST('action', 'aZ09') == 'presend') {
+					if (empty($this->param['reply_to_event_id']) && empty($withtoselected) && count($tmparray) == 1 && GETPOST('action', 'aZ09') == 'presend') {
 						$withtoselected = array_keys($tmparray);
 					}
 					$out .= $form->multiselectarray("receiverccuser", $tmparray, $withtoselected, 0, 0, 'inline-block minwidth500', 0, "");
@@ -1453,6 +1456,12 @@ class FormMail extends Form
 			}
 		}
 
+		foreach ($this->initialRecipients as $address) {
+			$tmparray[$address] = $address;
+		}
+		if (!empty($this->initialRecipients) && !GETPOSTISSET('receiver') && GETPOST('mode', 'aZ09') === 'init') {
+			$withtoselected = $this->initialRecipients;
+		}
 		$out .= $this->getHtmlForFreetagRecipient('receiver', $tmparray, $withtoselected);
 		$out .= "</td></tr>\n";
 		return $out;

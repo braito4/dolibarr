@@ -691,3 +691,7 @@ ALTER TABLE llx_website_page MODIFY COLUMN content longtext;
 ALTER TABLE llx_ai_chat_message MODIFY COLUMN content_raw mediumtext;
 
 INSERT INTO llx_c_type_resource (code, label, active) VALUES ('RES_MACHINES', 'Machines', 1);
+
+ALTER TABLE llx_actioncomm MODIFY COLUMN reply_to text;
+ALTER TABLE llx_actioncomm ADD COLUMN email_in_reply_to varchar(257);
+ALTER TABLE llx_actioncomm ADD COLUMN email_references text;

@@ -2271,7 +2271,7 @@ class EmailCollector extends CommonObject
 					$subject = $this->decodeSMTPSubject((string) ($overview['subject'] ?? ''));
 				} else {
 					$fromstring = (string) $overview[0]->from;
-					$replytostring = (!empty($overview['in_reply-to']) ? $overview['in_reply-to'] : (!empty($headers['Reply-To']) ? $headers['Reply-To'] : "")) ;
+					$replytostring = !empty($headers['Reply-To']) ? $this->decodeSMTPSubject($headers['Reply-To']) : '';
 
 					$sender = !empty($overview[0]->sender) ? $overview[0]->sender : '';
 					$to = $overview[0]->to;
@@ -2395,6 +2395,9 @@ class EmailCollector extends CommonObject
 				$arrayofreferences = array();
 				if (!empty($headers['References'])) {
 					$arrayofreferences = preg_split('/(,|\s+)/', $headers['References']);
+				}
+				if (!empty($headers['In-Reply-To'])) {
+					array_unshift($arrayofreferences, trim($headers['In-Reply-To']));
 				}
 				if (!in_array('<'.$msgid.'>', $arrayofreferences)) {
 					$arrayofreferences = array_merge($arrayofreferences, array('<'.$msgid.'>'));
@@ -3213,6 +3216,9 @@ class EmailCollector extends CommonObject
 								$actioncomm->userownerid = $user->id; // Owner of action
 								// Fields when action is an email (content should be added into note)
 								$actioncomm->email_msgid = $msgid;
+								$actioncomm->email_reply_to = $replytostring;
+								$actioncomm->email_in_reply_to = $headers['In-Reply-To'] ?? '';
+								$actioncomm->email_references = $headers['References'] ?? '';
 								$actioncomm->email_from  = $fromstring;
 								$actioncomm->email_sender = $sender;
 								$actioncomm->email_to    = $to;
@@ -3228,6 +3234,10 @@ class EmailCollector extends CommonObject
 									if (is_object($objectemail) && $objectemail->module) {
 										$actioncomm->elementtype .= '@'.$objectemail->module;
 									}
+								}
+
+								if ($actioncode === 'EMAIL_IN' && !$actioncomm->elementid && $actioncomm->email_in_reply_to && $actioncomm->socid) {
+									$actioncomm->fk_parent = $actioncomm->findOrderEmailParent((int) $conf->entity, true);
 								}
 
 								// Keep the direct parent even when storing the full mail headers is disabled.

@@ -42,6 +42,49 @@ use OAuth\Common\Consumer\Credentials;
  */
 class CMailFile
 {
+	/**
+	 * Normalize a single stored or on-wire Message-ID to one angle-bracketed identifier.
+	 *
+	 * @param string|null $value Message identifier
+	 * @return string Empty for invalid input
+	 */
+	public static function normalizeMessageId($value)
+	{
+		if (!is_string($value) || strlen($value) > 257 || preg_match('/[\x00-\x1f\x7f]/', $value)) {
+			return '';
+		}
+		$value = trim($value, ' ');
+		if (substr($value, 0, 1) === '<' && substr($value, -1) === '>') {
+			$value = substr($value, 1, -1);
+		}
+		return strlen($value) <= 255 && preg_match('/^[^\s<>@,;]+@[^\s<>@,;]+$/D', $value) ? '<'.$value.'>' : '';
+	}
+
+	/**
+	 * Read a References header, including legal header folding and older comma-separated values.
+	 *
+	 * @param string|null $value References header
+	 * @return string Unique Message-IDs in conversation order
+	 */
+	public static function normalizeReferences($value)
+	{
+		if (!is_string($value) || $value === '') {
+			return '';
+		}
+		$value = preg_replace("/\r?\n[ \t]+/", ' ', $value);
+		if (preg_match('/[\r\n\x00]/', $value)) {
+			return '';
+		}
+		$ids = array();
+		foreach (preg_split('/[\s,]+/', trim($value), -1, PREG_SPLIT_NO_EMPTY) as $token) {
+			$id = self::normalizeMessageId($token);
+			if ($id !== '') {
+				$ids[$id] = $id;
+			}
+		}
+		return implode(' ', $ids);
+	}
+
 	/** @var string Context of mail ('standard', 'emailing', 'ticket', 'password') */
 	public $sendcontext;
 	/** @var string Send mode of mail ('mail', 'smtps', 'swiftmailer', ...) */
@@ -488,8 +531,8 @@ class CMailFile
 		$this->reply_to = dol_sanitizeEmail($replyto);
 		$this->errors_to = dol_sanitizeEmail($errors_to);
 		$this->trackid = $trackid;
-		$this->in_reply_to = $in_reply_to;
-		$this->references = $references;
+		$this->in_reply_to = self::normalizeMessageId($in_reply_to);
+		$this->references = self::normalizeReferences($references);
 		// Set arrays with attached files info
 		$this->filename_list = $filename_list;
 		$this->mimetype_list = $mimetype_list;
@@ -1761,11 +1804,11 @@ class CMailFile
 
 		// Add 'In-Reply-To:' header with the Message-Id we answer
 		if (!empty($this->in_reply_to)) {
-			$out .= 'In-Reply-To: <'.$this->in_reply_to.'>'.$this->eol2;
+			$out .= 'In-Reply-To: '.$this->in_reply_to.$this->eol2;
 		}
 		// Add 'References:' header with list of all Message-ID in thread history
 		if (!empty($this->references)) {
-			$out .= 'References: '.$this->references.$this->eol2;
+			$out .= 'References: '.wordwrap($this->references, 76, $this->eol2.' ').$this->eol2;
 		}
 
 		if (!empty($_SERVER['REMOTE_ADDR'])) {

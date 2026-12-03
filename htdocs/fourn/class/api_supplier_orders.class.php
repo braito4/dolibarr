@@ -111,10 +111,16 @@ class SupplierOrders extends DolibarrApi
 		}
 		$result['last_sent_at'] = gmdate('c', (int) $latest->datep);
 		$incoming = $scope." and (t.code:=:'AC_EMAIL_IN')";
+		$parent = $agenda->index('t.datep,t.id', 'DESC', 1, 0, '', $incoming.' and (t.fk_parent:=:'.((int) $latest->id).')', $fields);
+		if ($parent) {
+			$result['reply_status'] = 'direct_reply';
+			$result['reply'] = $parent[0];
+			return $result;
+		}
 		$mid = trim($latest->email_msgid ?? '', '<>');
 		if ($mid !== '') {
 			$hash = hash('sha256', $mid);
-			$matches = $agenda->index('t.datep,t.id', 'DESC', 1, 0, '', $incoming." and (t.extraparams:like:'%".$hash."%')", $fields.',extraparams');
+			$matches = $agenda->index('t.datep,t.id', 'DESC', 1, 0, '', $incoming." and (t.email_in_reply_to:is:NULL) and (t.extraparams:like:'%".$hash."%')", $fields.',extraparams');
 			if ($matches && ($matches[0]->extraparams['reply_parent_sha256'] ?? '') === $hash) {
 				unset($matches[0]->extraparams);
 				$result['reply_status'] = 'direct_reply';
@@ -122,11 +128,11 @@ class SupplierOrders extends DolibarrApi
 				return $result;
 			}
 		}
-		$received = $agenda->index('t.datep,t.id', 'DESC', 1, 0, '', $incoming, $fields.',extraparams');
+		$received = $agenda->index('t.datep,t.id', 'DESC', 1, 0, '', $incoming, $fields.',extraparams,email_in_reply_to,fk_parent');
 		$result['reply_status'] = 'no_recorded_reply';
 		if ($received && [(int) $received[0]->datep, (int) $received[0]->id] > [(int) $latest->datep, (int) $latest->id]) {
 			$result['reply_status'] = 'subsequent_email_unverified';
-			$result['latest_incoming_relation'] = $mid !== '' && !empty($received[0]->extraparams['reply_parent_sha256']) ? 'different_parent' : 'unknown';
+			$result['latest_incoming_relation'] = $mid !== '' && (!empty($received[0]->fk_parent) || !empty($received[0]->extraparams['reply_parent_sha256'])) ? 'different_parent' : 'unknown';
 			unset($received[0]->extraparams);
 			$result['latest_incoming'] = $received[0];
 		}
@@ -1658,6 +1664,13 @@ class SupplierOrderMail
 		if (!is_string($fromType) || !in_array($fromType, array('user', 'company', 'robot'), true)) {
 			throw new RestException(400, 'from_type must be user, company or robot');
 		}
+		$reply = null;
+		if (isset($input['reply_to_event_id'])) {
+			$reply = $this->replyContext($order, $input['reply_to_event_id']);
+			if (!array_key_exists('to', $input)) {
+				$input['to'] = $reply['to'];
+			}
+		}
 		if (!array_key_exists('to', $input)) {
 			if ($order->fetch_thirdparty() <= 0) {
 				throw new RestException(409, 'Cannot read the supplier email address');
@@ -1667,13 +1680,13 @@ class SupplierOrderMail
 		$message = array(
 			'subject' => $input['subject'], 'body' => $input['body'], 'from_type' => $fromType, 'from' => isset($input['from_type']) || empty($template['sender']) ? $this->sender($actor, $fromType) : $template['sender'],
 			'to' => $this->addresses($input['to']), 'cc' => $this->addresses($input['cc'] ?? array()),
-			'bcc' => $this->addresses($input['bcc'] ?? array()), 'in_reply_to' => ''
+			'bcc' => $this->addresses($input['bcc'] ?? array()), 'in_reply_to' => $reply['in_reply_to'] ?? '',
+			'references' => $reply['references'] ?? '', 'parent_subject' => $reply['subject'] ?? ''
 		);
 		if ($message['to'] === '') {
 			throw new RestException(400, 'At least one recipient is required');
 		}
 		if (isset($input['reply_to_event_id'])) {
-			$message['in_reply_to'] = $this->replyMessageId($order, $input['reply_to_event_id']);
 			$message['reply_to_event_id'] = (int) $input['reply_to_event_id'];
 		}
 		$attachments = $input['attachments'] ?? array();
@@ -1904,7 +1917,7 @@ class SupplierOrderMail
 			}
 			$mail = new CMailFile($message['subject'], $message['to'], $message['from'], $message['body'], $paths,
 				array_fill(0, count($paths), 'application/pdf'), $names, $message['cc'], $bcc, 0, 0, '', '',
-				'sord'.$order->id, '', 'standard', '', '', $message['in_reply_to'], $message['in_reply_to']);
+				'sord'.$order->id, '', 'standard', '', '', $message['in_reply_to'], $message['references']);
 			if ($mail->error || $mail->errors || !$mail->addr_to) {
 				throw new RestException(400, 'Cannot construct the email with the current mail configuration');
 			}
@@ -1952,7 +1965,8 @@ class SupplierOrderMail
 		return array('order_id' => (int) $order->id, 'order_ref' => $order->ref,
 			'from' => $mail->addr_from, 'reply_to' => $mail->reply_to, 'to' => $mail->addr_to, 'cc' => $mail->addr_cc, 'bcc' => $mail->addr_bcc,
 			'subject' => $message['subject'], 'body' => $message['body'], 'format' => 'text',
-			'in_reply_to' => $message['in_reply_to'], 'attachments' => $manifest);
+			'reply_to_event_id' => $message['reply_to_event_id'] ?? null, 'parent_subject' => $message['parent_subject'],
+			'in_reply_to' => $message['in_reply_to'], 'references' => $message['references'], 'attachments' => $manifest);
 	}
 
 	/**
@@ -1994,27 +2008,21 @@ class SupplierOrderMail
 	/**
 	 * @param CommandeFournisseur $order Order
 	 * @param mixed $eventId Previous order email event
-	 * @return string Validated Message-ID
+	 * @return array Validated thread and default recipients
 	 */
-	protected function replyMessageId($order, $eventId)
+	protected function replyContext($order, $eventId)
 	{
 		if ((!is_int($eventId) && (!is_string($eventId) || !ctype_digit($eventId)))
 			|| filter_var($eventId, FILTER_VALIDATE_INT) === false || (int) $eventId <= 0) {
 			throw new RestException(400, 'Invalid reply_to_event_id');
 		}
 		$event = $this->replyEvent((int) $eventId);
-		if ((int) $event->elementid !== (int) $order->id || $event->elementtype !== 'order_supplier'
-			|| !in_array($event->code, array('AC_ORDER_SUPPLIER_SENTBYMAIL', 'AC_EMAIL_IN'), true)
-			|| ($event->code === 'AC_EMAIL_IN' && (empty($event->socid) || (int) $event->socid !== (int) $order->socid))
-			|| empty($event->email_msgid)
-			|| preg_match('/[\r\n\x00]/', $event->email_msgid)) {
-			throw new RestException(400, 'The reply event must be an accessible sent or received email linked to this order with a Message-ID');
+		require_once DOL_DOCUMENT_ROOT.'/comm/action/class/actioncomm.class.php';
+		$reply = ActionComm::getSupplierOrderReplyContext($event, $order);
+		if (!$reply) {
+			throw new RestException(400, 'The reply event must be an accessible email linked to this supplier order with a valid Message-ID');
 		}
-		$messageId = trim($event->email_msgid, '<>');
-		if (!preg_match('/^[^<>\s]+@[^<>\s]+$/D', $messageId)) {
-			throw new RestException(400, 'The previous email has an invalid Message-ID');
-		}
-		return '<'.$messageId.'>';
+		return $reply;
 	}
 
 	/**
@@ -2063,6 +2071,9 @@ class SupplierOrderMail
 		$previousContext = $order->context;
 		$fields = array('email_msgid' => $mail->msgid, 'email_subject' => $message['subject'],
 			'email_from' => $mail->addr_from, 'email_reply_to' => $mail->reply_to, 'email_to' => $mail->addr_to, 'email_tocc' => $mail->addr_cc, 'email_tobcc' => $mail->addr_bcc);
+		$order->context['email_parent_event_id'] = $message['reply_to_event_id'] ?? 0;
+		$order->context['email_in_reply_to'] = $message['in_reply_to'] ?? '';
+		$order->context['email_references'] = $message['references'] ?? '';
 		$previousFields = get_object_vars($order);
 		foreach ($fields as $key => $value) {
 			// The native Agenda trigger reads the mail headers from the business object.

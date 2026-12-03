@@ -173,6 +173,25 @@ if (!isModEnabled('reception')) {
 	$usercanreceive = $user->hasRight("reception", "creer");
 }
 
+// The selected event is resolved again on every form submission (including sending).
+$mailReplyContext = null;
+if (GETPOSTISSET('reply_to_event_id')) {
+	require_once DOL_DOCUMENT_ROOT.'/comm/action/class/actioncomm.class.php';
+	$parentEmail = new ActionComm($db);
+	if (!empty($user->socid) || !$usercanorder || !$user->hasRight('agenda', 'myactions', 'read')
+		|| (!in_array((int) $object->status, array(CommandeFournisseur::STATUS_ACCEPTED, 3, 4, 5), true) && !getDolGlobalString('SUPPLIER_ORDER_SENDBYEMAIL_FOR_ALL_STATUS'))
+		|| $parentEmail->fetch(GETPOSTINT('reply_to_event_id')) <= 0
+		|| (!$user->hasRight('agenda', 'allactions', 'read') && $parentEmail->userownerid != $user->id)
+		|| !restrictedArea($user, 'agenda', $parentEmail, 'actioncomm&societe', 'myactions|allactions', 'fk_soc', 'id', 0, 1)) {
+		accessforbidden();
+	}
+	$mailReplyContext = ActionComm::getSupplierOrderReplyContext($parentEmail, $object);
+	if (!$mailReplyContext) {
+		accessforbidden();
+	}
+	$mailReplyContext['event_id'] = (int) $parentEmail->id;
+}
+
 // Permissions for includes
 $permissionnote		= $usercancreate; // Used by the include of actions_setnotes.inc.php
 $permissiondellink	= $usercancreate; // Used by the include of actions_dellink.inc.php

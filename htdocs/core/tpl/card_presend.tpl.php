@@ -489,6 +489,15 @@ if ($action == 'presend') {
 	$formmail->param['returnurl'] = $_SERVER["PHP_SELF"].'?id='.$object->id;
 	$formmail->param['fileinit'] = $fileinit;
 	$formmail->param['object_entity'] = $object->entity;
+	if (!empty($mailReplyContext)) {
+		$langs->load('agenda');
+		$formmail->param['reply_to_event_id'] = $mailReplyContext['event_id'];
+		$formmail->initialRecipients = $mailReplyContext['to'];
+		if (!GETPOSTISSET('sendto') && !GETPOSTISSET('receiver') && !getDolGlobalInt('MAIL_ENABLE_FREETAG_RECIPIENT_INPUT')) {
+			$formmail->withtofree = dol_escape_htmltag(implode(', ', $mailReplyContext['to'])) ?: 1;
+		}
+		print '<p>'.$langs->trans('InReplyToEmail').' <a href="'.DOL_URL_ROOT.'/comm/action/card.php?id='.$mailReplyContext['event_id'].'">'.dol_escape_htmltag($mailReplyContext['subject'] ?: $mailReplyContext['in_reply_to']).'</a></p>';
+	}
 
 	// Show form
 	print $formmail->get_form();

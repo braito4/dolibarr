@@ -306,8 +306,15 @@ class ApiSupplierOrderHeaderUpdateTest extends CommonClassTest
 		$this->service->reply->code = 'AC_EMAIL_IN';
 		$this->service->reply->socid = $this->order->socid;
 		$this->service->reply->email_msgid = '<hotel-reply@example.org>';
+		$this->service->reply->email_reply_to = '"Hotel, Reservations" <reservations@example.org>';
+		$this->service->reply->email_from = 'automated@example.org';
+		$this->service->reply->email_references = '<first@example.org> <previous@example.org>';
+		unset($args['to']);
 		$prepared = $this->service->prepare($this->order, $this->actor, $args);
 		$this->assertSame('<hotel-reply@example.org>', $prepared['preview']['in_reply_to']);
+		$this->assertStringContainsString('reservations@example.org', $prepared['preview']['to']);
+		$this->assertSame('<first@example.org> <previous@example.org> <hotel-reply@example.org>', $prepared['preview']['references']);
+		$this->assertSame(12, $prepared['preview']['reply_to_event_id']);
 		$this->service->reply->socid++;
 		$this->assertEmailRefused($args, $prepared['expected_hash'], 400);
 		$this->service->reply->socid = $this->order->socid;

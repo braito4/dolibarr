@@ -1730,9 +1730,10 @@ class InterfaceActionsAuto extends DolibarrTriggers
 	 */
 	protected function setEmailFields($actioncomm, $object)
 	{
-		foreach (array('email_msgid', 'email_from', 'email_reply_to', 'email_subject', 'email_to', 'email_tocc', 'email_tobcc', 'errors_to') as $field) {
+		foreach (array('email_msgid', 'email_from', 'email_reply_to', 'email_in_reply_to', 'email_references', 'email_subject', 'email_to', 'email_tocc', 'email_tobcc', 'errors_to') as $field) {
 			$value = array_key_exists($field, $object->context) ? $object->context[$field] : ($object->$field ?? null);
 			$actioncomm->$field = empty($value) ? null : $value;
 		}
+		$actioncomm->fk_parent = (int) ($object->context['email_parent_event_id'] ?? 0);
 	}
 }

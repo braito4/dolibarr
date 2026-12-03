@@ -224,3 +224,5 @@ STOCKTRANSFER_UNVALIDATEInDolibarr=Stock transfer %s set back to draft.
 STOCKTRANSFER_MODIFYInDolibarr=Stock transfer %s modified.
 ExtEventOrganizer=Organizer
 ExtEventAttendees=Attendees
+ReplyToThisEmail=Reply to this email
+InReplyToEmail=In reply to
