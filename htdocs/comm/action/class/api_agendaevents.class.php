@@ -512,8 +512,8 @@ class AgendaEvents extends DolibarrApi
 	{
 		$note = $data['note_private'] ?? ($data['note'] ?? null);
 		if (is_string($note) && $this->actioncomm->hasEmailReplyBody()) {
-			require_once DOL_DOCUMENT_ROOT.'/ai/class/emailcleaner.class.php';
-			$this->actioncomm->note_private = parent::_checkValForAPI('note_private', EmailCleaner::getReplyNoteHtml($note), $this->actioncomm);
+			require_once DOL_DOCUMENT_ROOT.'/emailcollector/class/emailcollector.class.php';
+			$this->actioncomm->note_private = parent::_checkValForAPI('note_private', EmailCollector::getReplyNoteHtml($note), $this->actioncomm);
 		}
 	}
 

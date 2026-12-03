@@ -684,8 +684,8 @@ class ActionComm extends CommonObject
 			if ($this->email_in_reply_to || $this->email_references || $this->fk_parent) {
 				$this->fk_parent = $this->findEmailParent((int) $conf->entity, false, $user);
 			}
-			require_once DOL_DOCUMENT_ROOT.'/ai/class/emailcleaner.class.php';
-			$this->note_private = EmailCleaner::extractReplyOnlyTextBasic($this->note_private);
+			require_once DOL_DOCUMENT_ROOT.'/emailcollector/class/emailcollector.class.php';
+			$this->note_private = EmailCollector::extractReplyOnlyTextBasic($this->note_private);
 		}
 		if ($this->email_reply_to && dol_strlen($this->email_reply_to) > 255) {
 			$this->error = 'Reply-To exceeds the Agenda address field length';
@@ -1033,14 +1033,10 @@ class ActionComm extends CommonObject
 	 */
 	public function findEmailParent($entity, $identifyOrder = false, $actor = null)
 	{
-		require_once DOL_DOCUMENT_ROOT.'/core/class/CMailFile.class.php';
-		$parentId = CMailFile::normalizeMessageId($this->email_in_reply_to);
-		if ($parentId === '' && !$this->email_in_reply_to && $this->email_references) {
-			// A References chain ends with the immediate parent when In-Reply-To is absent.
-			$refs = explode(' ', CMailFile::normalizeReferences($this->email_references));
-			$parentId = end($refs);
-		}
-		if (($parentId === '' && (!$this->fk_parent || !$actor || $this->email_in_reply_to)) || ($identifyOrder && !$this->socid)) {
+		require_once DOL_DOCUMENT_ROOT.'/emailcollector/class/emailcollector.class.php';
+		$threading = EmailCollector::getMessageThreading($this->email_msgid, $this->email_in_reply_to, $this->email_references);
+		$parentId = $threading['parent_message_id'];
+		if ($threading['link_type'] === 'unresolved' || ($parentId === null && (!$this->fk_parent || !$actor)) || ($identifyOrder && !$this->socid)) {
 			return 0;
 		}
 		$sql = "SELECT a.id, a.email_msgid, a.fk_element FROM ".MAIN_DB_PREFIX."actioncomm a";
@@ -1055,8 +1051,8 @@ class ActionComm extends CommonObject
 				$sql .= " AND a.fk_user_action=".((int) $this->userownerid);
 			}
 		}
-		if ($parentId !== '') {
-			$id = $this->db->escape(trim($parentId, '<>'));
+		if ($parentId !== null) {
+			$id = $this->db->escape($parentId);
 			$sql .= " AND a.email_msgid IN ('".$id."','<".$id.">')";
 		}
 		if ($this->fk_parent) {
@@ -1066,7 +1062,7 @@ class ActionComm extends CommonObject
 		$res = $this->db->query($sql);
 		$parent = null;
 		while ($res && ($row = $this->db->fetch_object($res))) {
-			if ($parentId !== '' && CMailFile::normalizeMessageId($row->email_msgid) !== $parentId) {
+			if ($parentId !== null && CMailFile::normalizeMessageId($row->email_msgid) !== '<'.$parentId.'>') {
 				continue;
 			}
 			if ($parent) {
@@ -1109,7 +1105,7 @@ class ActionComm extends CommonObject
 	 * @param User $actor Acting user
 	 * @return bool Whether the user may read this particular Agenda event
 	 */
-	private function canReadEmailEvent($actor)
+	public function canReadEmailEvent($actor)
 	{
 		return $actor->hasRight('agenda', 'myactions', 'read')
 			&& ($actor->hasRight('agenda', 'allactions', 'read') || $this->userownerid == $actor->id)
@@ -1805,8 +1801,8 @@ class ActionComm extends CommonObject
 		$this->label = dol_trunc(sanitizeVal($this->label, 'alphawithlgt'), 128);
 		$this->note_private = dol_htmlcleanlastbr(trim(!isset($this->note_private) ? $this->note : $this->note_private));
 		if ($this->hasEmailReplyBody()) {
-			require_once DOL_DOCUMENT_ROOT.'/ai/class/emailcleaner.class.php';
-			$this->note_private = EmailCleaner::extractReplyOnlyTextBasic($this->note_private);
+			require_once DOL_DOCUMENT_ROOT.'/emailcollector/class/emailcollector.class.php';
+			$this->note_private = EmailCollector::extractReplyOnlyTextBasic($this->note_private);
 		}
 		if (empty($this->percentage)) {
 			$this->percentage = 0;

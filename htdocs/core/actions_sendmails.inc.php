@@ -374,10 +374,10 @@ if (($action == 'send' || $action == 'relance') && !GETPOST('addfile') && !GETPO
 
 			$message = GETPOST('message', 'restricthtml');
 			if (!empty($mailReplyContext)) {
-				require_once DOL_DOCUMENT_ROOT.'/ai/class/emailcleaner.class.php';
+				require_once DOL_DOCUMENT_ROOT.'/emailcollector/class/emailcollector.class.php';
 				$original = GETPOST('message', 'none', 2);
 				$original = is_string($original) ? $original : '';
-				$replyNote = EmailCleaner::getReplyNoteHtml($original);
+				$replyNote = EmailCollector::getReplyNoteHtml($original);
 				// The HTML filter collapses line breaks in messages composed in the plain textarea.
 				if (strpbrk($original, "\r\n") !== false && !dol_textishtml($original) && strip_tags($original) === $original) {
 					$message = sanitizeVal('<div>'.dol_nl2br(htmlspecialchars($original, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'), 1).'</div>', 'restricthtml');

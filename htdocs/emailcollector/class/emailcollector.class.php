@@ -276,6 +276,706 @@ class EmailCollector extends CommonObject
 
 
 	/**
+	 * Normalize MIME line endings without changing the words of a message.
+	 *
+	 * @param string $text Message text
+	 * @return string Normalized text
+	 */
+	public static function normalizeMessageText($text)
+	{
+		return trim(str_replace(array("\r\n", "\r"), "\n", (string) $text));
+	}
+
+	/**
+	 * Read the three threading headers from the outer message. Unfold continuation lines before parsing IDs.
+	 *
+	 * @param string $header Raw MIME headers, optionally followed by the body
+	 * @param string $overviewId IMAP overview ID when the raw header omits Message-ID
+	 * @return array<string,mixed> Thread identifiers
+	 */
+	public static function getThreadingFromHeader($header, $overviewId = '')
+	{
+		$header = preg_split("/\r\n\r\n|\n\n|\r\r/", (string) $header, 2)[0];
+		$header = preg_replace("/(?:\r\n|\n|\r)[ \t]+/", ' ', $header);
+		$fields = array();
+		foreach (preg_split("/\r\n|\n|\r/", $header) as $line) {
+			if (preg_match('/^(Message-ID|In-Reply-To|References):[ \t]*(.*)$/iD', $line, $match)) {
+				$key = dol_strtolower($match[1]);
+				// Repeated identification fields cannot select a unique message or parent.
+				$fields[$key] = isset($fields[$key]) ? 'invalid' : trim($match[2]);
+			}
+		}
+		return self::getMessageThreading($fields['message-id'] ?? $overviewId, $fields['in-reply-to'] ?? '', $fields['references'] ?? '');
+	}
+
+	/**
+	 * Identify the direct parent independently of delivery order, business tracking and quoted text.
+	 *
+	 * @param ?string $messageId Current message identifier
+	 * @param ?string $inReplyTo Direct parent header
+	 * @param ?string $references Ancestor header
+	 * @return array<string,mixed> Case-preserved bare IDs. An unresolved parent is null.
+	 */
+	public static function getMessageThreading($messageId, $inReplyTo, $references)
+	{
+		require_once DOL_DOCUMENT_ROOT.'/core/class/CMailFile.class.php';
+		$current = trim(CMailFile::normalizeMessageId($messageId), '<>');
+		$direct = trim(CMailFile::normalizeMessageId($inReplyTo), '<>');
+		$references = str_replace('><', '> <', (string) $references);
+		$normalized = CMailFile::normalizeReferences($references);
+		$ids = ($normalized === '' ? array() : explode(' ', str_replace(array('<', '>'), '', $normalized)));
+		$parent = $direct;
+		if (trim((string) $inReplyTo) === '' && $ids) {
+			// A malformed last token must not promote an older ancestor to direct parent.
+			$tokens = preg_split('/[\s,]+/', trim($references), -1, PREG_SPLIT_NO_EMPTY);
+			$parent = trim(CMailFile::normalizeMessageId(end($tokens)), '<>');
+		}
+		if ($parent === $current) {
+			$parent = '';
+		}
+		$ancestors = $ids;
+		if ($direct !== '' && !in_array($direct, $ancestors, true)) {
+			$ancestors[] = $direct;
+		}
+		$root = $ids[0] ?? ($parent !== '' ? $parent : $current);
+		$type = ($parent !== '' ? ($direct !== '' ? 'direct_reply' : 'referenced_thread') : 'standalone');
+		if ($parent === '' && (trim((string) $inReplyTo) !== '' || trim($references) !== '')) {
+			$type = 'unresolved';
+		}
+		return array('message_id' => $current !== '' ? $current : null, 'event_id' => null, 'parent_event_id' => null,
+			'in_reply_to' => $direct !== '' ? $direct : null,
+			'references' => $ids, 'parent_message_id' => $parent !== '' ? $parent : null, 'ancestor_message_ids' => $ancestors,
+			'thread_depth' => count($ancestors), 'thread_key' => $root !== '' ? 'rfc822:'.hash('sha256', $root) : '', 'link_type' => $type);
+	}
+
+	/**
+	 * Find exactly one recorded email for a collector identity in its own entity.
+	 *
+	 * @param DoliDB $db Database handler
+	 * @param int $entity Collector entity
+	 * @param string $messageId Stored or angle-bracketed message ID
+	 * @return int Event ID, zero when absent, -1 on query failure, -2 when ambiguous
+	 */
+	public static function findRecordedEmailId($db, $entity, $messageId)
+	{
+		require_once DOL_DOCUMENT_ROOT.'/comm/action/class/actioncomm.class.php';
+		$id = trim((string) $messageId, '<> ');
+		if ($id === '') {
+			return 0;
+		}
+		$sql = "SELECT a.id, a.email_msgid FROM ".MAIN_DB_PREFIX."actioncomm a";
+		$sql .= " LEFT JOIN ".MAIN_DB_PREFIX."c_actioncomm c ON c.id=a.fk_action";
+		$sql .= " WHERE a.entity=".((int) $entity)." AND a.email_msgid IN ('".$db->escape($id)."','<".$db->escape($id).">')";
+		$sql .= " AND ".ActionComm::getEmailDirectionSql('a')." IS NOT NULL";
+		$res = $db->query($sql);
+		if (!$res) {
+			return -1;
+		}
+		$eventId = 0;
+		while ($row = $db->fetch_object($res)) {
+			if ($row->email_msgid === $id || $row->email_msgid === '<'.$id.'>') {
+				if ($eventId) {
+					$eventId = -2;
+					break;
+				}
+				$eventId = (int) $row->id;
+			}
+		}
+		$db->free($res);
+		return $eventId;
+	}
+
+	/**
+	 * Attach visible Agenda IDs to the transport metadata for this exact collected message.
+	 *
+	 * @param DoliDB $db Database handler
+	 * @param int $entity Collector entity
+	 * @param array<string,mixed> $threading Result of getThreadingFromHeader
+	 * @param User $actor Acting user
+	 * @param int $recordedId ID returned by the recordevent operation for this same message
+	 * @param ?ActionComm $scope Visible business context for a hook running before recordevent
+	 * @return array<string,mixed> Thread metadata with local event and parent IDs
+	 */
+	public static function getRecordedEmailThread($db, $entity, array $threading, User $actor, $recordedId = 0, ?ActionComm $scope = null)
+	{
+		require_once DOL_DOCUMENT_ROOT.'/comm/action/class/actioncomm.class.php';
+		$threading['event_id'] = null;
+		$threading['parent_event_id'] = null;
+		if ($threading['message_id'] === null) {
+			return $threading;
+		}
+		$id = $recordedId ?: self::findRecordedEmailId($db, $entity, $threading['message_id']);
+		if ($id === 0 && $scope && $threading['parent_message_id'] !== null && $scope->email_msgid === $threading['message_id']
+			&& $scope->email_in_reply_to === $threading['parent_message_id']) {
+			$scope = clone $scope;
+			$parent = 0;
+			if ($scope->code === 'AC_EMAIL_IN' && !$scope->elementid && $scope->socid) {
+				$parent = $scope->findEmailParent($entity, true, $actor);
+			}
+			if (!$parent) {
+				$parent = $scope->findEmailParent($entity, false, $actor);
+			}
+			$threading['parent_event_id'] = $parent ?: null;
+			return $threading;
+		}
+		$event = new ActionComm($db);
+		if ($id > 0 && $event->fetch($id, '', '', '', 0) > 0 && (int) $event->entity === (int) $entity && $event->is_email
+			&& trim((string) $event->email_msgid, '<>') === $threading['message_id'] && $event->canReadEmailEvent($actor)) {
+			$threading['event_id'] = (int) $event->id;
+			$parent = $event->getEmailParent($actor);
+			$threading['parent_event_id'] = $parent ? (int) $parent->id : null;
+		}
+		return $threading;
+	}
+
+	/**
+	 * Prepare the same Agenda scope for recording the email and for collection hooks.
+	 *
+	 * @param array<string,mixed> $threading Outer message headers
+	 * @param User $actor Owner of the event
+	 * @param int $socid Identified third party
+	 * @param string $elementType Tracked element type
+	 * @param int $elementId Tracked element ID
+	 * @param ?CommonObject $linkedObject Tracked object, if any
+	 * @return ActionComm Newly prepared email event
+	 */
+	private function getCollectedEmailEvent(array $threading, User $actor, $socid, $elementType, $elementId, $linkedObject)
+	{
+		$event = new ActionComm($this->db);
+		$event->userownerid = $actor->id;
+		$event->socid = $socid;
+		$event->email_msgid = (string) $threading['message_id'];
+		$event->email_in_reply_to = $threading['parent_message_id'] ?? '';
+		$event->email_references = $threading['link_type'] === 'unresolved' ? '' : implode(' ', $threading['references']);
+		if (!in_array($elementType, array('societe', 'contact', 'project', 'user'), true)) {
+			$event->fk_element = $elementId;
+			$event->elementid = $elementId;
+			$event->elementtype = $elementType;
+			if (!empty($linkedObject->module)) {
+				$event->elementtype .= '@'.$linkedObject->module;
+			}
+		}
+		return $event;
+	}
+
+	/**
+	 * Extract Message-ID from raw RFC822 header.
+	 *
+	 * @param string $header Raw RFC822 header
+	 * @return string
+	 */
+	public static function extractMessageIdFromHeader($header)
+	{
+		return (string) self::getThreadingFromHeader($header)['message_id'];
+	}
+
+	/**
+	 * Extract unfolded RFC822 header value.
+	 *
+	 * @param string $header Raw RFC822 header
+	 * @param string $fieldName Header field name
+	 * @return string
+	 */
+	public static function extractHeaderFieldValue($header, $fieldName)
+	{
+		$header = preg_split("/\r\n\r\n|\n\n|\r\r/", (string) $header, 2)[0];
+		$header = preg_replace("/(?:\r\n|\n|\r)[ \t]+/", ' ', $header);
+		if ($fieldName !== '' && preg_match('/^'.preg_quote($fieldName, '/').':[ \t]*([^\r\n]*)/mi', $header, $match)) {
+			return trim(str_replace(array('<', '>'), '', $match[1]));
+		}
+		return '';
+	}
+
+	/**
+	 * Parse message-id list from References-like header.
+	 *
+	 * @param string $raw Raw References header
+	 * @return array<int,string>
+	 */
+	public static function extractHeaderMessageIds($raw)
+	{
+		$raw = trim((string) $raw);
+		if ($raw === '') return array();
+
+		$out = array();
+		if (preg_match_all('/<([^>]+)>/', $raw, $m)) {
+			foreach ((array) $m[1] as $v) {
+				$v = trim((string) $v);
+				if ($v === '') continue;
+				$out[] = $v;
+			}
+		}
+		if (empty($out)) {
+			$parts = preg_split('/\s+/', str_replace(array(',', ';'), ' ', $raw));
+			if (is_array($parts)) {
+				foreach ($parts as $p) {
+					$p = trim(str_replace(array('<', '>'), '', (string) $p));
+					if ($p === '' || strpos($p, '@') === false) continue;
+					$out[] = $p;
+				}
+			}
+		}
+
+		$out = array_values(array_unique($out));
+		if (count($out) > 20) $out = array_slice($out, -20);
+		return $out;
+	}
+
+	/**
+	 * Normalize one RFC message identifier for comparisons.
+	 *
+	 * @param string $messageId Message identifier
+	 * @return string
+	 */
+	public static function normalizeMessageId($messageId)
+	{
+		$messageId = trim((string) $messageId);
+		$messageId = trim($messageId, "<> \t\n\r\0\x0B");
+		return dol_strtolower($messageId);
+	}
+
+	/**
+	 * Normalize and de-duplicate RFC message identifiers without changing order.
+	 *
+	 * @param array<int,string> $messageIds Message identifiers
+	 * @return array<int,string>
+	 */
+	public static function normalizeMessageIdList($messageIds)
+	{
+		$out = array();
+		$seen = array();
+		foreach ((array) $messageIds as $messageId) {
+			$messageId = self::normalizeMessageId((string) $messageId);
+			if ($messageId === '' || isset($seen[$messageId])) continue;
+			$seen[$messageId] = true;
+			$out[] = $messageId;
+		}
+		if (count($out) > 20) $out = array_slice($out, -20);
+		return $out;
+	}
+
+	/**
+	 * Build a stable technical thread key from RFC lineage.
+	 *
+	 * The oldest References entry is preferred because replies that are not
+	 * consecutive still share it. This is only correlation metadata and never a
+	 * business interpretation.
+	 *
+	 * @param string $messageId Current message identifier
+	 * @param string $inReplyTo Direct parent identifier
+	 * @param array<int,string> $references Reference lineage
+	 * @return string
+	 */
+	public static function buildThreadKey($messageId, $inReplyTo, $references)
+	{
+		$references = self::normalizeMessageIdList($references);
+		$root = (!empty($references) ? (string) $references[0] : self::normalizeMessageId($inReplyTo));
+		if ($root === '') $root = self::normalizeMessageId($messageId);
+		return ($root !== '' ? 'rfc822:'.hash('sha256', $root) : '');
+	}
+
+	/**
+	 * Build deterministic current/quoted scopes and a technical timeline.
+	 *
+	 * @param string $body Raw email body
+	 * @param string $subject Current subject
+	 * @param string $from Current sender
+	 * @param string $date Current Date header
+	 * @param string $messageId Current message identifier
+	 * @param string $inReplyTo Direct parent identifier
+	 * @param array<int,string> $references Reference lineage
+	 * @return array<string,mixed>
+	 */
+	public static function buildMessageScopesBasic($body, $subject = '', $from = '', $date = '', $messageId = '', $inReplyTo = '', $references = array())
+	{
+		$body = self::normalizeMessageText((string) $body);
+		$replyOnly = self::extractReplyOnlyTextBasic($body);
+		$quotedBlocks = self::extractQuotedMessageBlocksBasic($body, 16);
+		$quotedParts = array();
+		$current = self::getMessageThreading($messageId, $inReplyTo, implode(' ', $references));
+		$timeline = array(array(
+			'kind' => 'current_message',
+			'index' => -1,
+			'from' => (trim((string) $from) !== '' ? trim((string) $from) : null),
+			'date_raw' => (trim((string) $date) !== '' ? trim((string) $date) : null),
+			'subject' => (trim((string) $subject) !== '' ? trim((string) $subject) : null),
+			'message_id' => $current['message_id'],
+			'in_reply_to' => $current['in_reply_to'],
+			'references' => $current['references'],
+		));
+
+		foreach ($quotedBlocks as $index => $block) {
+			if (!is_array($block)) continue;
+			$text = trim((string) ($block['text'] ?? ''));
+			if ($text !== '') $quotedParts[] = $text;
+			$timeline[] = array(
+				'kind' => 'quoted_message',
+				'index' => (int) $index,
+				'from' => ($block['from'] ?? null),
+				'date_raw' => ($block['date_raw'] ?? null),
+				'subject' => ($block['subject'] ?? null),
+				'message_id' => ($block['message_id'] ?? null),
+				'in_reply_to' => ($block['in_reply_to'] ?? null),
+				'references' => (array) ($block['references'] ?? array()),
+			);
+		}
+
+		$quotedContext = trim(implode("\n\n", $quotedParts));
+		if ($quotedContext === '') $quotedContext = self::extractQuotedThreadSnippetBasic($body, 1200);
+		if (dol_strlen($quotedContext) > 2400) $quotedContext = dol_substr($quotedContext, 0, 2400);
+
+		$warnings = array();
+		if ($quotedContext !== '' && empty($quotedBlocks)) $warnings[] = 'quoted_context_without_structured_blocks';
+
+		return array(
+			'schema_version' => 1,
+			'parser' => 'emailcleaner_message_scopes_v1',
+			'reply_only' => $replyOnly,
+			'quoted_context' => $quotedContext,
+			'quoted_blocks' => $quotedBlocks,
+			'timeline' => $timeline,
+			'parsing_warnings' => $warnings,
+		);
+	}
+
+	/**
+	 * Extract quoted message blocks with neutral RFC metadata.
+	 *
+	 * @param string $body Raw email body
+	 * @param int $maxBlocks Maximum blocks
+	 * @return array<int,array<string,mixed>>
+	 */
+	public static function extractQuotedMessageBlocksBasic($body, $maxBlocks = 16)
+	{
+		$body = self::normalizeMessageText((string) $body);
+		$maxBlocks = max(1, min(32, (int) $maxBlocks));
+		if ($body === '') return array();
+
+		$lines = preg_split('/\n/', $body);
+		if (!is_array($lines)) return array();
+		$blocks = array();
+		$current = array();
+		$collecting = false;
+		/**
+		 * @param array<int,array<string,mixed>> $blocks Parsed quoted blocks
+		 * @param array<int,string> $current Current block lines
+		 * @param bool $collecting Whether a quoted block has started
+		 * @return void
+		 */
+		$flush = function (array &$blocks, array &$current, bool $collecting) use ($maxBlocks) {
+			if (!$collecting || empty($current) || count($blocks) >= $maxBlocks) {
+				$current = array();
+				return;
+			}
+			$raw = trim(implode("\n", $current));
+			$current = array();
+			if ($raw === '') return;
+			$header = self::extractLeadingQuotedHeaderBasic($raw);
+			$text = trim((string) ($header['body'] ?? $raw));
+			if ($text === '') return;
+			$blocks[] = array(
+				'from' => ($header['from'] ?? null),
+				'date_raw' => ($header['date_raw'] ?? null),
+				'subject' => ($header['subject'] ?? null),
+				'message_id' => ($header['message_id'] ?? null),
+				'in_reply_to' => ($header['in_reply_to'] ?? null),
+				'references' => (array) ($header['references'] ?? array()),
+				'text' => (dol_strlen($text) > 1200 ? dol_substr($text, 0, 1200) : $text),
+			);
+		};
+
+		foreach ($lines as $line) {
+			$trim = trim((string) $line);
+			$isSeparator = (bool) preg_match('/^(?:-{2,}\s*)?(?:original message|mensaje original|mensagem original|forwarded message|message transfere|weitergeleitete nachricht)(?:\s*-{2,})?$/iu', trim($trim, '- '));
+			$isWroteLine = (bool) preg_match('/^(?:on|el|em|le|am|op)\s+.{1,300}\s+(?:wrote|escribio|escreveu|a ecrit|schrieb|schreef)\s*:?$/iu', $trim);
+			$isHeaderStart = (bool) preg_match('/^(?:from|de|da|von|van|sent|enviado|enviada|date|fecha|data)\s*:/iu', $trim);
+			if ($isSeparator || $isWroteLine || ($isHeaderStart && !$collecting)) {
+				$flush($blocks, $current, $collecting);
+				$collecting = true;
+				if (!$isSeparator) $current[] = preg_replace('/^>+\s*/', '', (string) $line);
+				continue;
+			}
+			if ($collecting) {
+				if ($isHeaderStart && !empty($current) && preg_match('/(?:^|\n)\s*$/', implode("\n", array_slice($current, -2)))) {
+					$flush($blocks, $current, $collecting);
+					$collecting = true;
+				}
+				$current[] = preg_replace('/^>+\s*/', '', (string) $line);
+			}
+		}
+		$flush($blocks, $current, $collecting);
+
+		return $blocks;
+	}
+
+	/**
+	 * Parse neutral metadata from the leading header of a quoted block.
+	 *
+	 * @param string $raw Quoted block
+	 * @return array<string,mixed>
+	 */
+	private static function extractLeadingQuotedHeaderBasic($raw)
+	{
+		$lines = preg_split('/\n/', self::normalizeMessageText((string) $raw));
+		if (!is_array($lines)) $lines = array((string) $raw);
+		$headerLines = array();
+		$bodyLines = array();
+		$inHeader = true;
+		foreach ($lines as $line) {
+			$trim = trim((string) $line);
+			if ($inHeader && ($trim === '' || preg_match('/^(?:from|de|da|von|van|sent|enviado|enviada|date|fecha|data|to|para|subject|asunto|assunto|objet|betreff|onderwerp|message-id|in-reply-to|references)\s*:/iu', $trim))) {
+				$headerLines[] = $line;
+				if ($trim === '' && count($headerLines) > 1) $inHeader = false;
+				continue;
+			}
+			$inHeader = false;
+			$bodyLines[] = $line;
+		}
+		$header = implode("\n", $headerLines);
+		/**
+		 * @param array<int,string> $names Accepted header names
+		 * @return string
+		 */
+		$get = function (array $names) use ($header) {
+			foreach ((array) $names as $name) {
+				if (preg_match('/^'.preg_quote((string) $name, '/').'\s*:\s*(.+)$/miu', $header, $m)) return trim((string) $m[1]);
+			}
+			return '';
+		};
+		$messageId = self::normalizeMessageId($get(array('Message-ID')));
+		$inReplyTo = self::normalizeMessageId($get(array('In-Reply-To')));
+		return array(
+			'from' => ($get(array('From', 'De', 'Da', 'Von', 'Van')) ?: null),
+			'date_raw' => ($get(array('Sent', 'Enviado', 'Enviada', 'Date', 'Fecha', 'Data')) ?: null),
+			'subject' => ($get(array('Subject', 'Asunto', 'Assunto', 'Objet', 'Betreff', 'Onderwerp')) ?: null),
+			'message_id' => ($messageId !== '' ? $messageId : null),
+			'in_reply_to' => ($inReplyTo !== '' ? $inReplyTo : null),
+			'references' => self::normalizeMessageIdList(self::extractHeaderMessageIds($get(array('References')))),
+			'body' => trim(implode("\n", $bodyLines)),
+		);
+	}
+
+	/**
+	 * Build compact quoted context snippet for auditing/context transfer.
+	 *
+	 * @param string $body Raw email body
+	 * @param int $maxLen Maximum snippet length
+	 * @return string
+	 */
+	public static function extractQuotedThreadSnippetBasic($body, $maxLen = 1200)
+	{
+		$body = self::normalizeMessageText((string) $body);
+		$maxLen = (int) $maxLen;
+		if ($body === '') return '';
+		if ($maxLen <= 0) $maxLen = 1200;
+
+		$startPos = false;
+		foreach (array('original message', 'mensaje original', 'mensagem original', 'forwarded message') as $needle) {
+			$p = stripos($body, $needle);
+			if ($p !== false && ($startPos === false || $p < $startPos)) $startPos = $p;
+		}
+		if ($startPos === false) {
+			$lines = preg_split("/\n/", $body);
+			if (!is_array($lines)) return '';
+			$quoteLines = array();
+			foreach ($lines as $ln) {
+				$t = trim((string) $ln);
+				if ($t === '') continue;
+				if (preg_match('/^\>+/', $t)) {
+					$quoteLines[] = preg_replace('/^\>+\s*/', '', $t);
+				}
+			}
+			$txt = trim(implode("\n", $quoteLines));
+			return (dol_strlen($txt) > $maxLen ? dol_substr($txt, 0, $maxLen) : $txt);
+		}
+
+		$txt = trim(dol_substr($body, (int) $startPos, null, '8bit'));
+		if (dol_strlen($txt) > $maxLen) $txt = dol_substr($txt, 0, $maxLen);
+		return $txt;
+	}
+
+	/**
+	 * Collect the author's text and the visible words in PDF attachments for a review of this email.
+	 *
+	 * @param array<string,mixed> $handoff EmailCleaner handoff
+	 * @param array<int,array<string,mixed>> $layouts OCR results indexed by PDF attachment, in handoff order
+	 * @return array<string,mixed> Email metadata, citable sources and their locations
+	 */
+	public static function prepareReviewEvidence(array $handoff, array $layouts = array())
+	{
+		if (($handoff['handoff_version'] ?? '') !== 'emailcleaner_v2' || empty($handoff['email']['message_id'])) {
+			throw new InvalidArgumentException('A native cleaner handoff with a message ID is required');
+		}
+		$sources = array();
+		$body = $handoff['conversation_context']['body_context'] ?? array();
+		$reply = array_key_exists('reply_only', $body) ? trim((string) $body['reply_only']) : null;
+		foreach ($handoff['relevant_text'] ?? array() as $part) {
+			if (($part['type'] ?? '') !== 'main_content' || !is_string($part['text'] ?? null)) {
+				continue;
+			}
+			$text = self::extractReplyOnlyTextBasic($part['text']);
+			if ($reply !== null && $text !== '') {
+				// Old handoffs may combine quotes and current text. Accept literal lines in their original order.
+				$original = "\n".self::normalizeMessageText($reply)."\n";
+				$offset = 0;
+				$literal = array();
+				foreach (explode("\n", $text) as $line) {
+					if (trim($line) === '') {
+						$literal[] = '';
+						continue;
+					}
+					$pos = strpos($original, "\n".$line."\n", $offset);
+					if ($pos === false) {
+						continue;
+					}
+					$literal[] = $line;
+					$offset = $pos + strlen($line) + 1;
+				}
+				$text = trim(implode("\n", $literal));
+			}
+			if ($text !== '') {
+				$sources['reply'.count($sources)] = $text;
+			}
+		}
+
+		$documents = array();
+		$locations = array();
+		$ocrPending = false;
+		foreach (array_values($handoff['pdf_attachments'] ?? array()) as $index => $attachment) {
+			$layout = $layouts[$index] ?? array('issues' => array('ocr_unavailable'), 'pages' => array());
+			$documents[] = array('name' => $attachment['name'] ?? '', 'sha256' => $attachment['sha256'] ?? '',
+				'page_count' => $layout['page_count'] ?? null, 'issues' => $layout['issues']);
+			$ocrPending = $ocrPending || !empty($layout['issues']);
+			foreach ($layout['pages'] as $page) {
+				foreach ($page['lines'] as $line => $words) {
+					if (!$words) {
+						continue;
+					}
+					$key = 'pdf'.($index + 1).'.p'.$page['page'].'.l'.($line + 1);
+					$sources[$key] = implode(' ', array_column($words, 0));
+					$locations[$key] = array('document' => $index, 'page' => $page['page'], 'words' => $words);
+				}
+			}
+		}
+		if (!$sources && !$documents) {
+			throw new InvalidArgumentException('Missing current reply');
+		}
+		$pdfPending = !empty($handoff['needs_pdf_linking']);
+		return array(
+			'email' => array_intersect_key($handoff['email'], array_flip(array('message_id', 'raw_hash', 'date', 'from', 'subject'))),
+			'threading' => $handoff['conversation_context']['threading'] ?? array(),
+			'sources' => $sources, 'pdf_documents' => $documents, 'pdf_locations' => $locations,
+			'ocr_pending' => $ocrPending || (!$documents && $pdfPending),
+			'review_cleaning' => !empty($handoff['needs_reprocessing']), 'pdf_pending' => $pdfPending,
+		);
+	}
+
+	/**
+	 * Resolve the words cited by a reviewer into text and a bounding box on one PDF page.
+	 *
+	 * @param array<string,array<string,mixed>> $locations Word locations returned by prepareReviewEvidence
+	 * @param mixed $zones Proposed regions with a role and an ordered list of line keys or inclusive word ranges
+	 * @return array<int,array<string,mixed>> Verified regions with coordinates in thousandths of the page
+	 */
+	public static function getReviewedPdfZones(array $locations, $zones)
+	{
+		if (!$locations && empty($zones)) {
+			return array();
+		}
+		if (!is_array($zones) || array_values($zones) !== $zones) {
+			throw new UnexpectedValueException('Expected PDF zone interpretations');
+		}
+		$result = array();
+		foreach ($zones as $zone) {
+			if (!is_string($zone['role'] ?? null) || trim($zone['role']) === '' || empty($zone['sources'])
+				|| !is_array($zone['sources']) || array_values($zone['sources']) !== $zone['sources']) {
+				throw new UnexpectedValueException('Invalid PDF zone');
+			}
+			$words = array();
+			$first = null;
+			foreach ($zone['sources'] as $span) {
+				$key = is_array($span) ? ($span['source'] ?? null) : $span;
+				$location = is_string($key) ? ($locations[$key] ?? null) : null;
+				if (empty($location['words']) || ($first && ($first['page'] !== $location['page'] || $first['document'] !== $location['document']))) {
+					throw new UnexpectedValueException('Invalid PDF zone source or page');
+				}
+				$first = $first ?? $location;
+				$selected = $location['words'];
+				if (is_array($span)) {
+					$start = $span['first'] ?? null;
+					$end = $span['last'] ?? null;
+					if (!is_int($start) || !is_int($end) || $start < 0 || $end < $start || $end >= count($selected)) {
+						throw new UnexpectedValueException('Invalid PDF word range');
+					}
+					$selected = array_slice($selected, $start, $end - $start + 1);
+				}
+				array_push($words, ...$selected);
+			}
+			$result[] = array('role' => $zone['role'], 'sources' => $zone['sources'], 'document' => $first['document'],
+				'page' => $first['page'], 'text' => implode(' ', array_column($words, 0)),
+				'bbox' => array(min(array_column($words, 1)), min(array_column($words, 2)), max(array_column($words, 3)), max(array_column($words, 4))));
+		}
+		return $result;
+	}
+
+	/**
+	 * Prepare the author's text for a rich-text Agenda note while preserving its line breaks.
+	 *
+	 * @param string $body Plain text or HTML email
+	 * @return string Escaped HTML suitable for the Agenda note filter
+	 */
+	public static function getReplyNoteHtml($body)
+	{
+		$text = self::extractReplyOnlyTextBasic($body);
+		return '<div>'.dol_nl2br(htmlspecialchars($text, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'), 1).'</div>';
+	}
+
+	/**
+	 * Extract reply-only part with a conservative separator strategy.
+	 *
+	 * @param string $body Raw email body
+	 * @return string
+	 */
+	public static function extractReplyOnlyTextBasic($body)
+	{
+		$body = self::normalizeMessageText($body);
+		if (preg_match('/<(?:body|div|p|br|blockquote|section)(?:\s|\/?>)/i', $body)) {
+			// HTMLPurifier may insert a formatting newline after a visual line break.
+			$body = preg_replace('/(<br\s*\/?>)[ \t]*\n[ \t]*/i', '$1', $body);
+			$doc = new DOMDocument();
+			if ($doc->loadHTML('<?xml encoding="UTF-8">'.$body, LIBXML_NONET | LIBXML_NOERROR | LIBXML_NOWARNING)) {
+				$xpath = new DOMXPath($doc);
+				$quoted = $xpath->query('//blockquote | //script | //style | //*[contains(concat(" ", normalize-space(@class), " "), " gmail_quote ") or contains(concat(" ", normalize-space(@class), " "), " gmail_attr ") or contains(concat(" ", normalize-space(@class), " "), " yahoo_quoted ")]');
+				foreach ($quoted as $node) {
+					$node->parentNode->removeChild($node);
+				}
+				// Outlook puts the original message in siblings after this header.
+				foreach ($xpath->query('//*[@id="divRplyFwdMsg"]') as $marker) {
+					for ($node = $marker; $node && $node->nodeName !== 'body'; $node = $node->parentNode) {
+						while ($node->nextSibling) {
+							$node->parentNode->removeChild($node->nextSibling);
+						}
+					}
+					$marker->parentNode->removeChild($marker);
+				}
+				foreach ($xpath->query('//br | //div | //p | //li | //tr') as $node) {
+					$node->appendChild($doc->createTextNode("\n"));
+				}
+				$body = $doc->getElementsByTagName('body')->item(0);
+				$body = $body ? $body->textContent : '';
+			}
+		}
+
+		// Unmarked text after a forwarded-message separator or an Outlook header belongs to the old email.
+		$body = preg_split('/^\h*-{2,}\h*(?:original message|mensaje original|mensagem original|forwarded message|message d[’\x27]origine)\h*-{2,}\h*$|^\h*(?:from|de|von):[^\n]*\n(?:\h*\n)*\h*(?:sent|enviado|enviada|date|fecha|to|para|subject|asunto|objet):/imu', $body, 2)[0];
+		// Keep answers interleaved between quoted questions, including bottom-posted replies.
+		$body = preg_replace('/^\h*(?:&gt;|&#62;|&#x3e;)/im', '>', $body);
+		$body = preg_replace('/^\h*(?:on\b[^\n]*\bwrote|el\b[^\n]*\bescribió|em\b[^\n]*\bescreveu|le\b[^\n]*\ba écrit)\h*:\h*\n(?=(?:\h*\n)*\h*>)/imu', '', $body);
+		$body = preg_replace('/^\h*>[^\n]*(?:\n|$)/m', '', $body);
+		return trim($body);
+	}
+
+	/**
 	 * Constructor
 	 *
 	 * @param DoliDB $db Database handler
@@ -1907,6 +2607,8 @@ class EmailCollector extends CommonObject
 					$overview = imap_fetch_overview($connection, $imapemail, FT_UID);
 				}
 
+				$overviewId = getDolGlobalInt('MAIN_IMAP_USE_PHPIMAP') ? ($overview['message_id'] ?? '') : ($overview[0]->message_id ?? '');
+				$threading = self::getThreadingFromHeader($header, (string) $overviewId);
 				$header = preg_replace('/\r\n\s+/m', ' ', $header); // When a header line is on several lines, merge lines
 
 				$matches = array();
@@ -1914,7 +2616,7 @@ class EmailCollector extends CommonObject
 				$headers = array_combine($matches[1], $matches[2]);
 
 
-				$richarrayofemail[] = array('imapemail' => $imapemail, 'header' => $header, 'headers' => $headers, 'overview' => $overview, 'date' => empty($headers['Date']) ? false : strtotime($headers['Date']));
+				$richarrayofemail[] = array('imapemail' => $imapemail, 'header' => $header, 'headers' => $headers, 'overview' => $overview, 'threading' => $threading, 'date' => empty($headers['Date']) ? false : strtotime($headers['Date']));
 			}
 
 
@@ -1934,6 +2636,9 @@ class EmailCollector extends CommonObject
 				$header = $tmpval['header'];
 				$overview = $tmpval['overview'];
 				$headers = $tmpval['headers'];
+				$threading = $tmpval['threading'];
+				$recordedEventId = 0;
+
 
 				if (!empty($headers['in-reply-to']) && empty($headers['In-Reply-To'])) {
 					$headers['In-Reply-To'] = $headers['in-reply-to'];
@@ -1962,11 +2667,12 @@ class EmailCollector extends CommonObject
 					/** @var Webklex\PHPIMAP\Message $imapemail */
 					'@phan-var-force Webklex\PHPIMAP\Message $imapemail';
 					// $operationslog .= " - ".dol_escape_htmltag((string) $imapemail);
-					$msgid = str_replace(array('<', '>'), '', $overview['message_id']);
+					$msgid = str_replace(array('<', '>'), '', (string) ($overview['message_id'] ?? ''));
 				} else {
 					$operationslog .= " - ".dol_escape_htmltag((string) $imapemail);
-					$msgid = str_replace(array('<', '>'), '', $overview[0]->message_id);
+					$msgid = str_replace(array('<', '>'), '', (string) ($overview[0]->message_id ?? ''));
 				}
+				$msgid = $threading['message_id'] ?? $msgid;
 				$operationslog .= " - MsgId: ".$msgid;
 				$operationslog .= " - Date: ".($headers['Date'] ?? $langs->transnoentitiesnoconv("NotFound"));
 				$operationslog .= " - References: ".dol_escape_htmltag($headers['References'] ?? $langs->transnoentitiesnoconv("NotFound"))." - Subject: ".dol_escape_htmltag($headers['Subject']);
@@ -3168,9 +3874,11 @@ class EmailCollector extends CommonObject
 							}
 						} elseif ($operation['type'] == 'recordevent') {
 							// Create event
-							$actioncomm = new ActionComm($this->db);
+							$actioncomm = $this->getCollectedEmailEvent($threading, $user, $thirdpartystatic->id, $fk_element_type, $fk_element_id, $objectemail);
 
-							$alreadycreated = $actioncomm->fetch(0, '', '', $msgid);
+							// Preserve legacy opaque identifiers for deduplication. Never use an ambiguous outer ID as a thread anchor.
+							$recordMessageId = $threading['message_id'] ?? (CMailFile::normalizeMessageId($msgid) === '' ? $msgid : '');
+							$alreadycreated = $recordMessageId !== '' ? self::findRecordedEmailId($this->db, (int) $conf->entity, $recordMessageId) : -2;
 							if ($alreadycreated == 0) {
 								$operationslog .= '<br>We did not find existing actioncomm with msgid='.$msgid;
 
@@ -3211,16 +3919,12 @@ class EmailCollector extends CommonObject
 								$actioncomm->datep       = $dateemail;	// date of email
 								$actioncomm->datef       = $dateemail;	// date of email
 								$actioncomm->percentage  = -1; // Not applicable
-								$actioncomm->socid       = $thirdpartystatic->id;
 								$actioncomm->contact_id = $contactstatic->id;
 								$actioncomm->socpeopleassigned = (!empty($contactstatic->id) ? array($contactstatic->id) : array());
 								$actioncomm->authorid    = $user->id; // User saving action
-								$actioncomm->userownerid = $user->id; // Owner of action
 								// Fields when action is an email (content should be added into note)
-								$actioncomm->email_msgid = $msgid;
+								$actioncomm->email_msgid = $recordMessageId;
 								$actioncomm->email_reply_to = $replytostring;
-								$actioncomm->email_in_reply_to = $headers['In-Reply-To'] ?? '';
-								$actioncomm->email_references = $headers['References'] ?? '';
 								if ($actioncode === 'EMAIL_IN' || $actioncomm->email_in_reply_to || $actioncomm->email_references) {
 									// Agenda stores the author's reply in note. The existing parent stores the preceding message.
 									$actioncomm->note_private = $hasPlainBody ? $messagetext : $messageHtml;
@@ -3232,15 +3936,6 @@ class EmailCollector extends CommonObject
 								$actioncomm->email_tobcc = $sendtobcc;
 								$actioncomm->email_subject = $subject;
 								$actioncomm->errors_to   = '';
-
-								if (!in_array($fk_element_type, array('societe', 'contact', 'project', 'user'))) {
-									$actioncomm->fk_element  = $fk_element_id;
-									$actioncomm->elementid = $fk_element_id;
-									$actioncomm->elementtype = $fk_element_type;
-									if (is_object($objectemail) && $objectemail->module) {
-										$actioncomm->elementtype .= '@'.$objectemail->module;
-									}
-								}
 
 								if ($actioncode === 'EMAIL_IN' && !$actioncomm->elementid && ($actioncomm->email_in_reply_to || $actioncomm->email_references) && $actioncomm->socid) {
 									$actioncomm->fk_parent = $actioncomm->findEmailParent((int) $conf->entity, true, $user);
@@ -3304,11 +3999,18 @@ class EmailCollector extends CommonObject
 											}
 										}
 
+										$recordedEventId = (int) $actioncomm->id;
 										$operationslog .= '<br>Event created -> id='.dol_escape_htmltag((string) $actioncomm->id);
 									}
 								}
 							} else {
-								$operationslog .= '<br>An event in actioncomm table already exists for the msgid = '.$msgid.' so we bypass this action.';
+								if ($alreadycreated === -1) {
+									$errorforactions++;
+									$this->error = $this->db->lasterror();
+								} elseif ($alreadycreated > 0) {
+									$recordedEventId = $alreadycreated;
+								}
+								$operationslog .= '<br>Event recording skipped for Message-ID '.dol_escape_htmltag($msgid);
 							}
 						} elseif ($operation['type'] == 'recordjoinpiece') {
 							$data = [];
@@ -3938,6 +4640,11 @@ class EmailCollector extends CommonObject
 							}
 							$hookmanager->initHooks(array('emailcolector', 'emailcollector'));
 
+							$scope = null;
+							if (!$recordedEventId && $threading['parent_message_id'] !== null) {
+								$scope = $this->getCollectedEmailEvent($threading, $user, $thirdpartystatic->id, $fk_element_type, $fk_element_id, $objectemail);
+								$scope->code = 'AC_'.$actioncode;
+							}
 							$parameters = array(
 								'connection' =>  $connection,
 								'imapemail' => $imapemail,
@@ -3956,6 +4663,7 @@ class EmailCollector extends CommonObject
 								'messagehtml' => $messageHtml,
 								'subject' => $subject,
 								'header' => $header,
+								'email_threading' => self::getRecordedEmailThread($this->db, (int) $conf->entity, $threading, $user, $recordedEventId, $scope),
 								'attachments' => $attachments,
 								'new' => $isnewobject,
 								'cc' => (getDolGlobalInt('MAIN_IMAP_USE_PHPIMAP') && is_object($imapemail) ? $imapemail->get('cc') : null),

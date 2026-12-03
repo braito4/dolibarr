@@ -167,6 +167,83 @@ class EmailCollectorTest extends CommonClassTest
 		$this->assertSame('Günni GmbH', $object->name);
 	}
 
+	/** @return void */
+	public function testThreadingUsesOnlyOuterHeadersAndPreservesTheExactParent()
+	{
+		$headers = "mESSAGE-id:<Now@example.test>\r\nin-reply-to: <Earlier@example.test>\r\nReferences: <Root@example.test>\r\n\t<Latest@example.test>";
+		$t = EmailCollector::getThreadingFromHeader($headers."\r\n\r\nIn-Reply-To: <body@example.test>");
+		$this->assertSame('Now@example.test', $t['message_id']);
+		$this->assertSame('Earlier@example.test', $t['parent_message_id']);
+		$this->assertSame(array('Root@example.test', 'Latest@example.test'), $t['references']);
+		$this->assertSame('direct_reply', $t['link_type']);
+		$this->assertNull(EmailCollector::getThreadingFromHeader("Subject: Forwarded\n\nMessage-ID: <body@example.test>")['message_id']);
+		$refs = '<Root@example.test> <Last@example.test>';
+		$this->assertSame('Last@example.test', EmailCollector::getMessageThreading('', '', $refs)['parent_message_id']);
+		foreach (array(array('<one@example.test> <two@example.test>', $refs), array('invalid', $refs),
+			array('', $refs.' broken'), array('<Now@example.test>', $refs)) as $invalid) {
+			$t = EmailCollector::getMessageThreading('Now@example.test', $invalid[0], $invalid[1]);
+			$this->assertNull($t['parent_message_id']);
+			$this->assertSame('unresolved', $t['link_type']);
+		}
+		$this->assertNull(EmailCollector::getThreadingFromHeader($headers."\r\nIn-Reply-To: <Other@example.test>")['parent_message_id']);
+		$this->assertNull(EmailCollector::getThreadingFromHeader($headers."\r\nMessage-ID: <Other@example.test>", 'Now@example.test')['message_id']);
+		$this->assertSame('Fallback@example.test', EmailCollector::getThreadingFromHeader('Subject: Notice', 'Fallback@example.test')['message_id']);
+	}
+
+	/** @return void */
+	public function testCollectorDeliversAgendaIdsForTheExactRecordedMessage()
+	{
+		global $db, $user, $langs, $conf;
+		$db = $this->savdb;
+		$user = $this->savuser;
+		$langs = $this->savlangs;
+		$conf = $this->savconf;
+		require_once DOL_DOCUMENT_ROOT.'/comm/action/class/actioncomm.class.php';
+		$tag = uniqid('collector-');
+		$record = static function ($msgid, $parent = '') use ($db, $user) {
+			$event = new ActionComm($db);
+			$event->type_code = 'AC_OTH_AUTO';
+			$event->code = 'AC_EMAIL_IN';
+			$event->datep = dol_now();
+			$event->label = 'Collected reply';
+			$event->userownerid = $user->id;
+			$event->email_msgid = $msgid;
+			$event->email_in_reply_to = $parent;
+			$event->note_private = "Received.\n> Original request";
+			return $event->create($user);
+		};
+		$db->begin();
+		try {
+			$root = $record($tag.'-root@example.test');
+			$mid = $tag.'-answer@example.test';
+			$child = $record('<'.$mid.'>', $tag.'-root@example.test');
+			$this->assertGreaterThan(0, $root);
+			$this->assertGreaterThan(0, $child);
+			$t = EmailCollector::getMessageThreading($mid, $tag.'-root@example.test', '');
+			$linked = EmailCollector::getRecordedEmailThread($db, $conf->entity, $t, $user);
+			$this->assertSame($child, $linked['event_id']);
+			$this->assertSame($root, $linked['parent_event_id']);
+			$pending = EmailCollector::getMessageThreading($tag.'-pending@example.test', $mid, '');
+			$scope = new ActionComm($db);
+			$scope->code = 'AC_EMAIL_IN';
+			$scope->userownerid = $user->id;
+			$scope->email_msgid = $pending['message_id'];
+			$scope->email_in_reply_to = $mid;
+			$before = EmailCollector::getRecordedEmailThread($db, $conf->entity, $pending, $user, 0, $scope);
+			$this->assertNull($before['event_id']);
+			$this->assertSame($child, $before['parent_event_id']);
+			$scope->userownerid = $user->id + 100;
+			$this->assertNull(EmailCollector::getRecordedEmailThread($db, $conf->entity, $pending, $user, 0, $scope)['parent_event_id']);
+			$this->assertSame(0, EmailCollector::findRecordedEmailId($db, $conf->entity + 100, $mid));
+			$this->assertNull(EmailCollector::getRecordedEmailThread($db, $conf->entity, $t, $user, $root)['event_id']);
+			$this->assertGreaterThan(0, $record($mid));
+			$this->assertSame(-2, EmailCollector::findRecordedEmailId($db, $conf->entity, $mid));
+			$this->assertNull(EmailCollector::getRecordedEmailThread($db, $conf->entity, $t, $user)['event_id']);
+		} finally {
+			$db->rollback();
+		}
+	}
+
 	/**
 	 * testEmailCollectorDelete
 	 *

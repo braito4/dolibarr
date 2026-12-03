@@ -265,19 +265,19 @@ class EmailCleanerTest extends CommonClassTest
 		$words = array(array('Total', 10, 50, 60, 75), array('150', 72, 50, 104, 75));
 		$layout = array('page_count' => 2, 'issues' => array(), 'pages' => array(
 			array('page' => 1, 'lines' => array($words)), array('page' => 2, 'lines' => array($words))));
-		$input = EmailCleaner::prepareReviewEvidence($handoff, array($layout));
+		$input = EmailCollector::prepareReviewEvidence($handoff, array($layout));
 		$this->assertSame('Sent Friday.', $input['sources']['reply0']);
 		$this->assertSame('Total 150', $input['sources']['pdf1.p1.l1']);
 		$this->assertTrue($input['ocr_pending']);
 		$this->assertSame(array('ocr_unavailable'), $input['pdf_documents'][1]['issues']);
 		$span = array('source' => 'pdf1.p1.l1', 'first' => 1, 'last' => 1);
 		$region = array('role' => 'Amount', 'sources' => array($span));
-		$zones = EmailCleaner::getReviewedPdfZones($input['pdf_locations'], array($region));
+		$zones = EmailCollector::getReviewedPdfZones($input['pdf_locations'], array($region));
 		$this->assertSame('150', $zones[0]['text']);
 		$this->assertSame(array(72, 50, 104, 75), $zones[0]['bbox']);
 		foreach (array(array($span, 'pdf1.p2.l1'), array(array_merge($span, array('last' => 2)))) as $invalid) {
 			try {
-				EmailCleaner::getReviewedPdfZones($input['pdf_locations'], array(array('role' => 'Amount', 'sources' => $invalid)));
+				EmailCollector::getReviewedPdfZones($input['pdf_locations'], array(array('role' => 'Amount', 'sources' => $invalid)));
 				$this->fail('Invalid PDF region was accepted');
 			} catch (UnexpectedValueException $e) {
 				$this->assertStringContainsString('Invalid PDF', $e->getMessage());
@@ -286,7 +286,31 @@ class EmailCleanerTest extends CommonClassTest
 		$handoff['conversation_context']['body_context']['reply_only'] = null;
 		unset($handoff['pdf_attachments']);
 		$this->expectException(InvalidArgumentException::class);
-		EmailCleaner::prepareReviewEvidence($handoff);
+		EmailCollector::prepareReviewEvidence($handoff);
+	}
+
+	/** @return void */
+	public function testRelevantTextPreservesConditionsAndOmitsOnlyLiteralNoise()
+	{
+		$body = "Good morning,\nBoth items are confirmed.\n-- \nAlex Smith\nsales@example.test\n\nIn May the service is unavailable.\nFrom: 15 May, the fee is 25 EUR.\nCan you confirm?\n> The fee was 20 EUR.";
+		$segments = array(array('type' => 'greeting', 'text' => 'Good morning,'),
+			array('type' => 'signature', 'text' => "--\nAlex Smith"), array('type' => 'system_noise', 'text' => 'the fee is 25 EUR.'));
+		$text = EmailCleaner::cleanRelevantText($body, $segments, 'Alex Smith <sales@example.test>');
+		$this->assertSame("Both items are confirmed.\n\nIn May the service is unavailable.\nFrom: 15 May, the fee is 25 EUR.\nCan you confirm?", $text);
+		$this->assertSame('', EmailCleaner::cleanRelevantText("Automatic footer\n> Earlier text", array(array('type' => 'legal_disclaimer', 'text' => 'Automatic footer'))));
+		$this->assertSame('Declined', EmailCleaner::cleanRelevantText("-- \nDeclined"));
+		$long = str_repeat("Item confirmed.\n", 600).'The last item is still pending.';
+		$this->assertSame($long, EmailCleaner::cleanRelevantText($long));
+		$handoff = array('handoff_version' => 'emailcleaner_v2', 'email' => array('message_id' => 'legacy@example.test'),
+			'conversation_context' => array('body_context' => array('reply_only' => "First fact.\nSignature\nSecond fact.")),
+			'relevant_text' => array(array('type' => 'main_content', 'text' => "First fact.\nSecond fact.")));
+		$this->assertSame(array('reply0' => "First fact.\nSecond fact."), EmailCollector::prepareReviewEvidence($handoff)['sources']);
+		$handoff['conversation_context']['body_context']['reply_only'] = "First fact.\nUnavailable.\nSignature\nSecond fact.";
+		$handoff['relevant_text'][0]['text'] = "First fact.\navailable.\nUnverified paraphrase.\nSecond fact.";
+		$this->assertSame(array('reply0' => "First fact.\nSecond fact."), EmailCollector::prepareReviewEvidence($handoff)['sources']);
+		$handoff['relevant_text'][0]['text'] = '';
+		$this->expectException(InvalidArgumentException::class);
+		EmailCollector::prepareReviewEvidence($handoff);
 	}
 
 	/**
