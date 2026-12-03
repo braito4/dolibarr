@@ -81,6 +81,12 @@ abstract class AbstractRestAPITest extends CommonClassTest
 		$db = $this->savdb;
 
 		$this->api_url = DOL_MAIN_URL_ROOT.'/api/index.php';
+		// Prefer a provisioned test user token on installations using the standard API key authentication.
+		$apiKey = getenv('DOL_CTI_API_KEY');
+		if ($apiKey !== false && $apiKey !== '') {
+			$this->api_key = $apiKey;
+			return;
+		}
 		$addheaders = array('Content-Type: application/json', 'Accept: application/json');
 
 		$method = get_called_class()."::".__FUNCTION__;

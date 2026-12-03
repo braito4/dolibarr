@@ -2973,7 +2973,7 @@ if ($id > 0 && $action != 'create') {
 				}
 			}
 			print '</td></tr>';
-			if ($object->fk_parent && $object->email_in_reply_to) {
+			if ($object->fk_parent) {
 				$parentEmail = new ActionComm($db);
 				if ($parentEmail->fetch($object->fk_parent) > 0
 					&& ($user->hasRight('agenda', 'allactions', 'read') || $parentEmail->userownerid == $user->id)

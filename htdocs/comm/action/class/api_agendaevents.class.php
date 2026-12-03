@@ -100,6 +100,9 @@ class AgendaEvents extends DolibarrApi
 		if (!DolibarrApi::_checkAccessToResource('agenda', $this->actioncomm->id, 'actioncomm', '', 'fk_soc', 'id')) {
 			throw new RestException(403, 'Access not allowed for login '.DolibarrApiAccess::$user->login);
 		}
+		if ($this->actioncomm->is_email && $this->actioncomm->fk_parent) {
+			$this->actioncomm->loadEmailThread(DolibarrApiAccess::$user);
+		}
 		return $this->_cleanObjectDatas($this->actioncomm);
 	}
 
@@ -211,6 +214,7 @@ class AgendaEvents extends DolibarrApi
 		$result = $this->db->query($sql);
 
 		if ($result) {
+			$headers = !$properties || array_intersect(array('email_in_reply_to', 'email_references'), explode(',', $properties));
 			$i = 0;
 			$num = $this->db->num_rows($result);
 			$min = min($num, ($limit <= 0 ? $num : $limit));
@@ -218,6 +222,9 @@ class AgendaEvents extends DolibarrApi
 				$obj = $this->db->fetch_object($result);
 				$actioncomm_static = new ActionComm($this->db);
 				if ($actioncomm_static->fetch($obj->id)) {
+					if ($headers && $actioncomm_static->is_email && $actioncomm_static->fk_parent) {
+						$actioncomm_static->loadEmailThread(DolibarrApiAccess::$user);
+					}
 					$obj_ret[] = $this->_filterObjectProperties($this->_cleanObjectDatas($actioncomm_static), $properties);
 				}
 				$i++;
@@ -275,6 +282,9 @@ class AgendaEvents extends DolibarrApi
 		}
 
 		foreach ($request_data as $field => $value) {
+			if ($field === 'is_email' || $field === 'email_direction') {
+				continue;
+			}
 			if ($field === 'caller') {
 				// Add a mention of caller so on trigger called after action, we can filter to avoid a loop if we try to sync back again with the caller
 				$this->actioncomm->context['caller'] = sanitizeVal($request_data['caller'], 'aZ09');
@@ -289,6 +299,7 @@ class AgendaEvents extends DolibarrApi
 			}
 			$this->actioncomm->$field = $this->_checkValForAPI($field, $value, $this->actioncomm);
 		}
+		$this->prepareEmailReplyNote($request_data);
 
 		// Check on the sanitized value, because it is the one that create() stores into fk_soc
 		$socid = (int) $this->actioncomm->socid;
@@ -362,6 +373,9 @@ class AgendaEvents extends DolibarrApi
 		}
 
 		foreach ($request_data as $field => $value) {
+			if ($field === 'is_email' || $field === 'email_direction') {
+				continue;
+			}
 			if ($field == 'id') {
 				continue;
 			}
@@ -379,6 +393,7 @@ class AgendaEvents extends DolibarrApi
 			}
 			$this->actioncomm->$field = $this->_checkValForAPI($field, $value, $this->actioncomm);
 		}
+		$this->prepareEmailReplyNote($request_data);
 
 		// Returning false sent back an HTTP 200 with a body of false, so a refused update looked like a
 		// success to the caller. update() returns <= 0 on an error, which is an error for the API too.
@@ -464,6 +479,23 @@ class AgendaEvents extends DolibarrApi
 	}
 
 	// phpcs:disable PEAR.NamingConventions.ValidFunctionName.PublicUnderscore
+	/**
+	 * Preserve quote boundaries before HTML purification collapses plaintext line breaks.
+	 *
+	 * @param array<string,mixed> $data Submitted fields
+	 * @return void
+	 */
+	private function prepareEmailReplyNote($data)
+	{
+		$note = $data['note_private'] ?? ($data['note'] ?? null);
+		if (is_string($note) && $this->actioncomm->hasEmailReplyBody()) {
+			require_once DOL_DOCUMENT_ROOT.'/ai/class/emailcleaner.class.php';
+			$text = EmailCleaner::extractReplyOnlyTextBasic($note);
+			$html = '<div>'.dol_nl2br(htmlspecialchars($text, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'), 1).'</div>';
+			$this->actioncomm->note_private = parent::_checkValForAPI('note_private', $html, $this->actioncomm);
+		}
+	}
+
 	/**
 	 * Preserve email identifiers and mailbox addresses that the generic text filter treats as HTML.
 	 *

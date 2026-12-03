@@ -119,7 +119,7 @@ class SupplierOrders extends DolibarrApi
 		$mid = trim($latest->email_msgid ?? '', '<>');
 		if ($mid !== '') {
 			$hash = hash('sha256', $mid);
-			$matches = $agenda->index('t.datep,t.id', 'DESC', 1, 0, '', $scope." and (t.email_in_reply_to:is:NULL) and (t.extraparams:like:'%".$hash."%')", $fields.',extraparams', false, 0, 'incoming');
+			$matches = $agenda->index('t.datep,t.id', 'DESC', 1, 0, '', $scope." and (t.fk_parent:=:0) and (t.extraparams:like:'%".$hash."%')", $fields.',extraparams', false, 0, 'incoming');
 			if ($matches && ($matches[0]->extraparams['reply_parent_sha256'] ?? '') === $hash) {
 				unset($matches[0]->extraparams);
 				$result['reply_status'] = 'direct_reply';
@@ -2064,7 +2064,7 @@ class SupplierOrderMail
 	protected function recordSent($order, $actor, array $message, $mail)
 	{
 		$order->actiontypecode = 'AC_EMAIL';
-		$order->actionmsg = dol_nl2br(dol_escape_htmltag($message['body']));
+		$order->actionmsg = dol_nl2br(htmlspecialchars($message['body'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'), 1);
 		$order->actionmsg2 = $message['subject'];
 		$order->sendtoid = array();
 		$previousContext = $order->context;

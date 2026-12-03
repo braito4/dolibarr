@@ -2185,7 +2185,9 @@ class EmailCollector extends CommonObject
 				/** @var Webklex\PHPIMAP\Attachment[] $attachments */
 
 				//$htmlmsg,$plainmsg,$charset,$attachments
-				$messagetext = $plainmsg ? $plainmsg : dol_string_nohtmltag((string) $htmlmsg, 0);
+				$hasPlainBody = is_string($plainmsg) && trim($plainmsg) !== '';
+				$messageHtml = $hasPlainBody ? '' : (string) $htmlmsg;
+				$messagetext = $hasPlainBody ? $plainmsg : dol_string_nohtmltag($messageHtml, 0);
 				// Removed emojis
 
 				if (utf8_valid($messagetext)) {
@@ -3219,6 +3221,10 @@ class EmailCollector extends CommonObject
 								$actioncomm->email_reply_to = $replytostring;
 								$actioncomm->email_in_reply_to = $headers['In-Reply-To'] ?? '';
 								$actioncomm->email_references = $headers['References'] ?? '';
+								if ($actioncode === 'EMAIL_IN' || $actioncomm->email_in_reply_to || $actioncomm->email_references) {
+									// Agenda stores the author's reply in note. The existing parent stores the preceding message.
+									$actioncomm->note_private = $hasPlainBody ? $messagetext : $messageHtml;
+								}
 								$actioncomm->email_from  = $fromstring;
 								$actioncomm->email_sender = $sender;
 								$actioncomm->email_to    = $to;
@@ -3236,14 +3242,8 @@ class EmailCollector extends CommonObject
 									}
 								}
 
-								if ($actioncode === 'EMAIL_IN' && !$actioncomm->elementid && $actioncomm->email_in_reply_to && $actioncomm->socid) {
-									$actioncomm->fk_parent = $actioncomm->findOrderEmailParent((int) $conf->entity, true);
-								}
-
-								// Keep the direct parent even when storing the full mail headers is disabled.
-								if ($actioncode === 'EMAIL_IN' && $fk_element_type === 'order_supplier'
-									&& preg_match('/^<([^<>\s]+@[^<>\s]+)>$/D', trim($headers['In-Reply-To'] ?? ''), $parentMessage)) {
-									$actioncomm->extraparams['reply_parent_sha256'] = hash('sha256', $parentMessage[1]);
+								if ($actioncode === 'EMAIL_IN' && !$actioncomm->elementid && ($actioncomm->email_in_reply_to || $actioncomm->email_references) && $actioncomm->socid) {
+									$actioncomm->fk_parent = $actioncomm->findEmailParent((int) $conf->entity, true, $user);
 								}
 
 								// Overwrite values with values extracted from source email
@@ -3953,6 +3953,7 @@ class EmailCollector extends CommonObject
 								'objectemail' => $objectemail,
 
 								'messagetext' => $messagetext,
+								'messagehtml' => $messageHtml,
 								'subject' => $subject,
 								'header' => $header,
 								'attachments' => $attachments,

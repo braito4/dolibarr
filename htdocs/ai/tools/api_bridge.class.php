@@ -1088,7 +1088,7 @@ class ToolApiBridge extends McpTool
 			'label' => 'agenda events, email correspondence, meetings and calls',
 			'methods' => [
 				'index' => [
-					'default_properties' => 'id,ref,label,type_code,code,is_email,email_direction,email_subject,datep,datef,fulldayevent,percentage,fk_soc,socid,elementtype,elementid,userownerid',
+					'default_properties' => 'id,ref,label,type_code,code,is_email,email_direction,email_subject,fk_parent,datep,datef,fulldayevent,percentage,fk_soc,socid,elementtype,elementid,userownerid',
 					'description' => "Read the Agenda for recorded correspondence. is_email identifies emails even among automatic events. Use email_direction to filter; unknown means an email with no recorded direction. Get the event by id to read the stored message. Filter a supplier order by both t.elementtype='order_supplier' and t.fk_element. Sort by t.datep,t.id for chronology. Dates datep/datef are Unix timestamps. Filter upcoming events with sqlfilters \"(t.datep:>=:'YYYY-MM-DD')\". AC_RDV is a meeting and AC_TEL is a phone call. Percentage -1 is a plain event, 0-99 an unfinished task, 100 done.",
 					'params' => [
 						'email_direction' => "Use 'any' for all recorded emails, 'incoming' for received, 'outgoing' for sent, or 'unknown'. Omit for all agenda events.",
@@ -1097,7 +1097,7 @@ class ToolApiBridge extends McpTool
 					]
 				],
 				'get' => [
-					'description' => "One event with its dates, owner, linked record and note. For email, read email_direction, email_subject, email_from, email_to, note_private (stored content) and available thread headers."
+					'description' => "One event with its dates, owner, linked record and note. For email, note_private contains the recorded message. A reply stores the author's words. Read fk_parent to retrieve the previous event, and email_direction, email_subject, email_from and email_to to identify each message."
 				]
 			]
 		];

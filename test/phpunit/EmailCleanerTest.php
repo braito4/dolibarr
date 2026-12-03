@@ -231,6 +231,31 @@ class EmailCleanerTest extends CommonClassTest
 	}
 
 	/**
+	 * Preserve the hotel's own answers wherever it wrote them.
+	 *
+	 * @return void
+	 */
+	public function testReplyTextExcludesQuotedRequests()
+	{
+		$cases = array(
+			array("Sí, confirmadas\r\n\r\n> Solicitamos dos individuales", 'Sí, confirmadas'),
+			array("> Solicitamos dos individuales", ''),
+			array("> ¿Dos individuales?\nSí.\n> ¿Con desayuno?\nSolo alojamiento.", "Sí.\nSolo alojamiento."),
+			array("El martes Ana escribió:\n> Solicitamos dos individuales\nSí, confirmadas", 'Sí, confirmadas'),
+			array('<div>Sí, confirmadas</div><div class="gmail_quote"><blockquote>Solicitud previa</blockquote></div>', 'Sí, confirmadas'),
+			array('<blockquote>Solicitud previa</blockquote><p>Sí, confirmadas</p>', 'Sí, confirmadas'),
+			array("<div>Dos.<br>\nSin desayuno.</div>", "Dos.\nSin desayuno."),
+			array('<div>Sí, confirmadas</div><div id="divRplyFwdMsg">De: Ana</div><div>Solicitud previa</div>', 'Sí, confirmadas'),
+			array("Sí, confirmadas\nDe: Ana\nEnviado: martes\nSolicitud previa", 'Sí, confirmadas'),
+			array("De: Santiago\nOfertamos dos individuales.", "De: Santiago\nOfertamos dos individuales."),
+			array(str_repeat('Habitación disponible. ', 300)."\n> Solicitud previa", trim(str_repeat('Habitación disponible. ', 300))),
+		);
+		foreach ($cases as $case) {
+			$this->assertSame($case[1], EmailCleaner::extractReplyOnlyTextBasic($case[0]));
+		}
+	}
+
+	/**
 	 * A direct parent already present in References must only count once.
 	 *
 	 * @return void

@@ -104,7 +104,8 @@ class EmailCleaner
 		if ($msgid === '') {
 			$msgid = sha1($subject."\n".$from."\n".dol_substr($rawBody, 0, 4000, '8bit'));
 		}
-		$messageScopes = self::buildMessageScopesBasic($rawBody, $subject, $from, $headerDate, $msgid, $inReplyTo, $references);
+		$bodyWithQuoteMarkers = (string) ($parameters['messagehtml'] ?? '');
+		$messageScopes = self::buildMessageScopesBasic($bodyWithQuoteMarkers !== '' ? $bodyWithQuoteMarkers : $rawBody, $subject, $from, $headerDate, $msgid, $inReplyTo, $references);
 		$replyOnly = (string) ($messageScopes['reply_only'] ?? '');
 		$quotedContext = (string) ($messageScopes['quoted_context'] ?? '');
 		$normalizedMessageId = self::normalizeMessageId($msgid);
@@ -163,7 +164,7 @@ class EmailCleaner
 			}
 		}
 
-		$cleanResult = $this->runEmailCleaner($subject, $from, $rawBody);
+		$cleanResult = $replyOnly !== '' ? $this->runEmailCleaner($subject, $from, $replyOnly) : array();
 		$cleanedText = (string) ($cleanResult['clean_body'] ?? '');
 		$confidence = (float) ($cleanResult['confidence'] ?? 0.0);
 		$segments = (!empty($cleanResult['segments']) && is_array($cleanResult['segments'])) ? $cleanResult['segments'] : array();
@@ -1226,40 +1227,40 @@ class EmailCleaner
 	public static function extractReplyOnlyTextBasic($body)
 	{
 		$body = self::normalizeText((string) $body);
-		if ($body === '') return '';
-
-		$separators = array(
-			'-----Original Message-----',
-			'----- Original Message -----',
-			'-----Mensaje original-----',
-			'----- Mensaje original -----',
-			'-----Mensagem original-----',
-			'----- Mensagem original -----',
-			'----- Forwarded message -----',
-		);
-		foreach ($separators as $sep) {
-			$pos = stripos($body, $sep);
-			if ($pos !== false && $pos > 0) {
-				return trim(dol_substr($body, 0, $pos, '8bit'));
+		if (preg_match('/<(?:body|div|p|br|blockquote|section)(?:\s|\/?>)/i', $body)) {
+			// HTMLPurifier may insert a formatting newline after a visual line break.
+			$body = preg_replace('/(<br\s*\/?>)[ \t]*\n[ \t]*/i', '$1', $body);
+			$doc = new DOMDocument();
+			if ($doc->loadHTML('<?xml encoding="UTF-8">'.$body, LIBXML_NONET | LIBXML_NOERROR | LIBXML_NOWARNING)) {
+				$xpath = new DOMXPath($doc);
+				$quoted = $xpath->query('//blockquote | //script | //style | //*[contains(concat(" ", normalize-space(@class), " "), " gmail_quote ") or contains(concat(" ", normalize-space(@class), " "), " gmail_attr ") or contains(concat(" ", normalize-space(@class), " "), " yahoo_quoted ")]');
+				foreach ($quoted as $node) {
+					$node->parentNode->removeChild($node);
+				}
+				// Outlook puts the original message in siblings after this header.
+				foreach ($xpath->query('//*[@id="divRplyFwdMsg"]') as $marker) {
+					for ($node = $marker; $node && $node->nodeName !== 'body'; $node = $node->parentNode) {
+						while ($node->nextSibling) {
+							$node->parentNode->removeChild($node->nextSibling);
+						}
+					}
+					$marker->parentNode->removeChild($marker);
+				}
+				foreach ($xpath->query('//br | //div | //p | //li | //tr') as $node) {
+					$node->appendChild($doc->createTextNode("\n"));
+				}
+				$body = $doc->getElementsByTagName('body')->item(0);
+				$body = $body ? $body->textContent : '';
 			}
 		}
 
-		$lines = preg_split("/\n/", $body);
-		if (!is_array($lines)) return $body;
-		$out = array();
-		foreach ($lines as $line) {
-			$trim = trim((string) $line);
-			if ($trim === '') {
-				if (!empty($out)) $out[] = '';
-				continue;
-			}
-			if (preg_match('/^(from|de|sent|enviado|to|para|subject|asunto)\b[^:]{0,12}:/i', $trim)) break;
-			if (preg_match('/^>+/', $trim)) break;
-			$out[] = $line;
-			if (dol_strlen(implode("\n", $out)) > 4000) break;
-		}
-
-		return trim(implode("\n", $out));
+		// Unmarked text after a forwarded-message separator or an Outlook header belongs to the old email.
+		$body = preg_split('/^\h*-{2,}\h*(?:original message|mensaje original|mensagem original|forwarded message|message d[’\x27]origine)\h*-{2,}\h*$|^\h*(?:from|de|von):[^\n]*\n(?:\h*\n)*\h*(?:sent|enviado|enviada|date|fecha|to|para|subject|asunto|objet):/imu', $body, 2)[0];
+		// Keep answers interleaved between quoted questions, including bottom-posted replies.
+		$body = preg_replace('/^\h*(?:&gt;|&#62;|&#x3e;)/im', '>', $body);
+		$body = preg_replace('/^\h*(?:on\b[^\n]*\bwrote|el\b[^\n]*\bescribió|em\b[^\n]*\bescreveu|le\b[^\n]*\ba écrit)\h*:\h*\n(?=(?:\h*\n)*\h*>)/imu', '', $body);
+		$body = preg_replace('/^\h*>[^\n]*(?:\n|$)/m', '', $body);
+		return trim($body);
 	}
 
 	/**

@@ -185,6 +185,7 @@ if (GETPOSTISSET('reply_to_event_id')) {
 		|| !restrictedArea($user, 'agenda', $parentEmail, 'actioncomm&societe', 'myactions|allactions', 'fk_soc', 'id', 0, 1)) {
 		accessforbidden();
 	}
+	$parentEmail->loadEmailThread($user);
 	$mailReplyContext = ActionComm::getSupplierOrderReplyContext($parentEmail, $object);
 	if (!$mailReplyContext) {
 		accessforbidden();
