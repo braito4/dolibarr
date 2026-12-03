@@ -88,12 +88,58 @@ class SupplierOrders extends DolibarrApi
 	}
 
 	/**
+	 * Show recorded email activity for one visible supplier order.
+	 *
+	 * @param int $id Supplier order ID
+	 * @return array<string,mixed> Count of visible sent events, last send and direct reply evidence
+	 * @url GET {id}/emails/status
+	 * @throws RestException
+	 */
+	public function getEmailStatus($id)
+	{
+		$order = $this->get($id);
+		require_once DOL_DOCUMENT_ROOT.'/comm/action/class/api_agendaevents.class.php';
+		$agenda = new AgendaEvents();
+		$scope = "(t.elementtype:=:'order_supplier') and (t.fk_element:=:".((int) $order->id).") and (t.fk_soc:=:".((int) $order->socid).")";
+		$fields = 'id,datep,email_msgid,email_subject';
+		$sent = $agenda->index('t.datep,t.id', 'DESC', 1, 0, '', $scope." and (t.code:=:'AC_ORDER_SUPPLIER_SENTBYMAIL')", $fields, true);
+		$latest = $sent['data'][0] ?? null;
+		$result = array('order_id' => (int) $order->id, 'sent_count' => (int) $sent['pagination']['total'],
+			'last_sent' => $latest, 'reply_status' => 'no_recorded_send', 'reply' => null);
+		if (!$latest) {
+			return $result;
+		}
+		$result['last_sent_at'] = gmdate('c', (int) $latest->datep);
+		$incoming = $scope." and (t.code:=:'AC_EMAIL_IN')";
+		$mid = trim($latest->email_msgid ?? '', '<>');
+		if ($mid !== '') {
+			$hash = hash('sha256', $mid);
+			$matches = $agenda->index('t.datep,t.id', 'DESC', 1, 0, '', $incoming." and (t.extraparams:like:'%".$hash."%')", $fields.',extraparams');
+			if ($matches && ($matches[0]->extraparams['reply_parent_sha256'] ?? '') === $hash) {
+				unset($matches[0]->extraparams);
+				$result['reply_status'] = 'direct_reply';
+				$result['reply'] = $matches[0];
+				return $result;
+			}
+		}
+		$received = $agenda->index('t.datep,t.id', 'DESC', 1, 0, '', $incoming, $fields.',extraparams');
+		$result['reply_status'] = 'no_recorded_reply';
+		if ($received && [(int) $received[0]->datep, (int) $received[0]->id] > [(int) $latest->datep, (int) $latest->id]) {
+			$result['reply_status'] = 'subsequent_email_unverified';
+			$result['latest_incoming_relation'] = $mid !== '' && !empty($received[0]->extraparams['reply_parent_sha256']) ? 'different_parent' : 'unknown';
+			unset($received[0]->extraparams);
+			$result['latest_incoming'] = $received[0];
+		}
+		return $result;
+	}
+
+	/**
 	 * Prepare a plain-text supplier order email for review, without sending.
 	 *
 	 * Body fields: subject and body (optional overrides); template_id (0 for default);
 	 * to, cc, bcc (lists of bare email
 	 * addresses); from_type (user, company, robot); attachments (existing PDF
-	 * filenames); reply_to_event_id (an accessible sent email of this order).
+	 * filenames); reply_to_event_id (an accessible sent or received email linked to this order).
 	 * Omitted to defaults to the supplier email; omitted attachments means none.
 	 * Returns effective recipients including automatic copies and an expected_hash for comparison.
 	 * No draft is stored. Templates are rendered as plain text. Attachment suggestions
@@ -1947,7 +1993,7 @@ class SupplierOrderMail
 
 	/**
 	 * @param CommandeFournisseur $order Order
-	 * @param mixed $eventId Previous outgoing email event
+	 * @param mixed $eventId Previous order email event
 	 * @return string Validated Message-ID
 	 */
 	protected function replyMessageId($order, $eventId)
@@ -1958,9 +2004,11 @@ class SupplierOrderMail
 		}
 		$event = $this->replyEvent((int) $eventId);
 		if ((int) $event->elementid !== (int) $order->id || $event->elementtype !== 'order_supplier'
-			|| $event->code !== 'AC_ORDER_SUPPLIER_SENTBYMAIL' || empty($event->email_msgid)
+			|| !in_array($event->code, array('AC_ORDER_SUPPLIER_SENTBYMAIL', 'AC_EMAIL_IN'), true)
+			|| ($event->code === 'AC_EMAIL_IN' && (empty($event->socid) || (int) $event->socid !== (int) $order->socid))
+			|| empty($event->email_msgid)
 			|| preg_match('/[\r\n\x00]/', $event->email_msgid)) {
-			throw new RestException(400, 'The reply event must be an accessible sent email of this order with a Message-ID');
+			throw new RestException(400, 'The reply event must be an accessible sent or received email linked to this order with a Message-ID');
 		}
 		$messageId = trim($event->email_msgid, '<>');
 		if (!preg_match('/^[^<>\s]+@[^<>\s]+$/D', $messageId)) {

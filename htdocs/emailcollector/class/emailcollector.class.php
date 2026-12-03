@@ -3230,7 +3230,11 @@ class EmailCollector extends CommonObject
 									}
 								}
 
-								//$actioncomm->extraparams = $extraparams;
+								// Keep the direct parent even when storing the full mail headers is disabled.
+								if ($actioncode === 'EMAIL_IN' && $fk_element_type === 'order_supplier'
+									&& preg_match('/^<([^<>\s]+@[^<>\s]+)>$/D', trim($headers['In-Reply-To'] ?? ''), $parentMessage)) {
+									$actioncomm->extraparams['reply_parent_sha256'] = hash('sha256', $parentMessage[1]);
+								}
 
 								// Overwrite values with values extracted from source email
 								$errorforthisaction = $this->overwritePropertiesOfObject($actioncomm, $operation['actionparam'], $messagetext, $subject, $header, $operationslog);

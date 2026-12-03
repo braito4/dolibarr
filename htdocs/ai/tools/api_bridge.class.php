@@ -526,6 +526,21 @@ class ToolApiBridge extends McpTool
 		$this->enrichments['supplier_orders'] = [
 			'label' => 'supplier order (purchase order)',
 			'methods' => [
+				'prepareEmail' => [
+					'suffix' => 'prepare_email', 'supplier_email' => true,
+					'description' => 'Preview a supplier order email with its effective recipients, text, template and PDFs. Use reply_to_event_id to follow up in the same thread. Returns the expected_hash needed for sending.',
+					'right' => [['fournisseur', 'commande', 'lire'], ['fournisseur', 'commande', 'commander']],
+				],
+				'sendEmail' => [
+					'suffix' => 'send_email', 'supplier_email' => true,
+					'description' => 'Send the prepared supplier order email after confirmation. Use the same message and expected_hash from prepare_email. Never automatically repeat a send.',
+					'write' => ['kind' => 'supplier_email', 'right' => ['fournisseur', 'commande', 'commander'], 'read_right' => ['fournisseur', 'commande', 'lire']],
+				],
+				'getEmailStatus' => [
+					'suffix' => 'email_status',
+					'description' => 'Report how many sends are recorded on this supplier order, the last sent date and subject, and whether a direct reply is recorded. A subsequent unverified email may concern another message. Counts cover visible Agenda events only.',
+					'right' => [['fournisseur', 'commande', 'lire'], ['agenda', 'myactions', 'read']],
+				],
 				'post' => [
 					'suffix' => 'create',
 					'description' => "Create a DRAFT supplier order (purchase order). Nothing is validated or sent: the draft is created and the user finishes it in Dolibarr, or asks for the next step explicitly. The third party is mandatory: give socid, or simply the third party name as the user said it (it is resolved here, do not call a search tool first); ask the user only when no third party is named at all. Give the lines; a line may name its product with product_ref and the catalogue price is used. The user confirms before anything is written.",
@@ -3793,6 +3808,26 @@ class ToolApiBridge extends McpTool
 			$schema = $this->updateInputSchema($meta['write']);
 		}
 
+		if (!empty($meta['supplier_email'])) {
+			$messageFields = [];
+			foreach (['subject', 'body', 'from_type'] as $field) {
+				$messageFields[$field] = ['type' => 'string'];
+			}
+			foreach (['to', 'cc', 'bcc', 'attachments'] as $field) {
+				$messageFields[$field] = ['type' => 'array', 'items' => ['type' => 'string']];
+			}
+			$messageFields['template_id'] = ['type' => 'integer', 'description' => '0 uses the default template.'];
+			$messageFields['reply_to_event_id'] = ['type' => 'integer', 'minimum' => 1];
+			$schema = ['type' => 'object', 'properties' => [
+				'id' => ['type' => 'integer', 'minimum' => 1],
+				'message' => ['type' => 'object', 'properties' => $messageFields, 'additionalProperties' => false],
+			], 'required' => ['id', 'message']];
+			if ($method === 'sendEmail') {
+				$schema['properties']['expected_hash'] = ['type' => 'string'];
+				$schema['required'][] = 'expected_hash';
+			}
+		}
+
 		// A write runs only once confirmed: the first call answers input_required
 		// with a requestState (see McpHandler::checkWriteConfirmation()), and the
 		// caller runs it by calling again with the same arguments plus it.
@@ -4345,6 +4380,9 @@ class ToolApiBridge extends McpTool
 	private function normaliseWriteArgs(array $args, array $write = array())
 	{
 		$this->unresolvedProducts = array();
+		if (($write['kind'] ?? '') === 'supplier_email') {
+			return $args;
+		}
 		if (!empty($write['supplier_workflow'])) {
 			return $this->normaliseSupplierOrderWorkflow($args, $write);
 		}
@@ -4821,6 +4859,25 @@ class ToolApiBridge extends McpTool
 			return McpTool::NO_WRITE;
 		}
 		$args = $this->applyFixedParams($toolName, $args);
+		if (($write['kind'] ?? '') === 'supplier_email') {
+			$prepared = $this->prepareReviewedSupplierEmail($args);
+			if (isset($prepared['error'])) {
+				return dol_escape_htmltag($prepared['error']);
+			}
+			$langs->load('mails');
+			$mail = $prepared['preview'];
+			$lines = [$langs->transnoentitiesnoconv('SendMail').' — '.$mail['order_ref']];
+			foreach (['from' => 'MailFrom', 'to' => 'MailTo', 'cc' => 'Cc', 'bcc' => 'Bcc', 'reply_to' => 'ReplyTo',
+				'in_reply_to' => 'In-Reply-To', 'subject' => 'MailTopic'] as $field => $label) {
+				if ($mail[$field] !== '') {
+					$lines[] = $langs->transnoentitiesnoconv($label).': '.$mail[$field];
+				}
+			}
+			if ($mail['attachments']) {
+				$lines[] = $langs->transnoentitiesnoconv('AttachedFiles').': '.implode(', ', array_column($mail['attachments'], 'name'));
+			}
+			return dol_escape_htmltag(implode("\n", $lines)."\n\n".$mail['body']);
+		}
 		if (!empty($write['update'])) {
 			try {
 				$args = $this->normaliseWriteArgs($args, $write);
@@ -5050,6 +5107,24 @@ class ToolApiBridge extends McpTool
 	}
 
 	/**
+	 * Rebuild the proposed message under the caller's native permissions for the confirmation gate.
+	 *
+	 * @param array<string,mixed> $args Send arguments
+	 * @return array<string,mixed> Effective preview or refusal
+	 */
+	private function prepareReviewedSupplierEmail(array $args)
+	{
+		$prepared = $this->execute('api_supplier_orders_prepare_email', ['id' => $args['id'] ?? null, 'message' => $args['message'] ?? null]);
+		if (isset($prepared['error'])) {
+			return $prepared;
+		}
+		if (empty($prepared['expected_hash']) || !is_string($args['expected_hash'] ?? null) || !hash_equals($prepared['expected_hash'], $args['expected_hash'])) {
+			return ['error' => 'Prepare the supplier order email again before sending.'];
+		}
+		return $prepared;
+	}
+
+	/**
 	 * The checks of writePrecheck() core makes itself.
 	 *
 	 * @param  string             $toolName Tool being called.
@@ -5065,6 +5140,11 @@ class ToolApiBridge extends McpTool
 			return '';
 		}
 		$args = $this->applyFixedParams($toolName, $args);
+
+		if (($write['kind'] ?? '') === 'supplier_email') {
+			$prepared = $this->prepareReviewedSupplierEmail($args);
+			return $prepared['error'] ?? '';
+		}
 
 		try {
 			$args = $this->normaliseWriteArgs($args, $write);
@@ -7536,6 +7616,10 @@ class ToolApiBridge extends McpTool
 			// advertises the fields flat, because that is what a model fills
 			// in, so the body is rebuilt here from everything it sent.
 			if ($pname === 'request_data') {
+				if (!empty($methodmeta['supplier_email'])) {
+					$callArgs[] = $method === 'prepareEmail' ? ($args['message'] ?? null) : array_intersect_key($args, array_flip(['message', 'expected_hash']));
+					continue;
+				}
 				// A line write: the body normaliseLineArgs() built, unchanged values included.
 				if ($writekind === 'line') {
 					$callArgs[] = (array) ($args['_body'] ?? array());
