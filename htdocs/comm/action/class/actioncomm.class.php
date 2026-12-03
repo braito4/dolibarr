@@ -1024,11 +1024,23 @@ class ActionComm extends CommonObject
 			$refs = CMailFile::normalizeMessageId($event->email_in_reply_to ?? '');
 		}
 		$addresses = $event->code === 'AC_EMAIL_IN' ? (($event->email_reply_to ?? '') ?: ($event->email_from ?? '')) : ($event->email_to ?? '');
+		return array('in_reply_to' => $parent, 'references' => CMailFile::normalizeReferences(trim($refs.' '.$parent)),
+			'subject' => (string) ($event->email_subject ?? ''), 'to' => self::emailMailboxes($addresses));
+	}
+
+	/**
+	 * Extract recipient addresses from a stored mail header, including quoted display names.
+	 *
+	 * @param string $addresses Mailbox list
+	 * @return string[] Validated addresses or an empty list
+	 */
+	public static function emailMailboxes($addresses)
+	{
 		$addresses = preg_replace("/\r?\n[ \t]+/", ' ', $addresses);
 		$to = array();
 		if ($addresses !== '' && !preg_match('/[\r\n\x00]/', $addresses)) {
 			foreach (preg_split('/,(?=(?:[^"]*"[^"]*")*[^"]*$)/', $addresses) as $mailbox) {
-				$address = preg_match('/<([^<>]+)>\s*$/D', $mailbox, $match) ? $match[1] : trim($mailbox);
+				$address = preg_match('/^[^<>]*<([^<>]+)>\s*$/D', $mailbox, $match) ? $match[1] : trim($mailbox);
 				if (!isValidEmail($address) || preg_match('/[<>";]/', $address)) {
 					$to = array();
 					break;
@@ -1036,8 +1048,7 @@ class ActionComm extends CommonObject
 				$to[] = $address;
 			}
 		}
-		return array('in_reply_to' => $parent, 'references' => CMailFile::normalizeReferences(trim($refs.' '.$parent)),
-			'subject' => (string) ($event->email_subject ?? ''), 'to' => array_values(array_unique($to)));
+		return array_values(array_unique($to));
 	}
 
 	/**

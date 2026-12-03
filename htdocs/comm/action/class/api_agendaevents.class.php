@@ -447,6 +447,52 @@ class AgendaEvents extends DolibarrApi
 
 	// phpcs:disable PEAR.NamingConventions.ValidFunctionName.PublicUnderscore
 	/**
+	 * Preserve email identifiers and mailbox addresses that the generic text filter treats as HTML.
+	 *
+	 * @param string $field Input field
+	 * @param mixed $value Submitted value
+	 * @param object $object Target event
+	 * @return mixed Validated value
+	 */
+	protected function _checkValForAPI($field, $value, $object)
+	{
+		if (in_array($field, array('email_msgid', 'email_in_reply_to', 'email_references', 'email_from', 'email_sender', 'email_to', 'email_tocc', 'email_tobcc', 'email_reply_to'), true)) {
+			if ($value === null || $value === '') {
+				return '';
+			}
+			if (!is_string($value) || preg_match('/[\r\n\x00]/', $value)) {
+				throw new RestException(400, 'Invalid email header '.$field);
+			}
+			require_once DOL_DOCUMENT_ROOT.'/core/class/CMailFile.class.php';
+			if ($field === 'email_in_reply_to' || $field === 'email_msgid') {
+				$id = CMailFile::normalizeMessageId($value);
+				if ($id !== '') {
+					return $field === 'email_msgid' ? trim($id, '<>') : $id;
+				}
+				if ($field === 'email_in_reply_to') {
+					throw new RestException(400, 'Invalid parent Message-ID');
+				}
+			} elseif ($field === 'email_references') {
+				foreach (preg_split('/[\s,]+/', trim($value), -1, PREG_SPLIT_NO_EMPTY) as $token) {
+					if (CMailFile::normalizeMessageId($token) === '') {
+						throw new RestException(400, 'Invalid References header');
+					}
+				}
+				return CMailFile::normalizeReferences($value);
+			} else {
+				$addresses = ActionComm::emailMailboxes($value);
+				if ($addresses) {
+					return implode(', ', $addresses);
+				}
+				if ($field === 'email_reply_to') {
+					throw new RestException(400, 'Invalid Reply-To address');
+				}
+			}
+		}
+		return parent::_checkValForAPI($field, $value, $object);
+	}
+
+	/**
 	 * Clean sensible object datas
 	 * @phpstan-template T
 	 *
