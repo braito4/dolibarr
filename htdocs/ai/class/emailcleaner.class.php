@@ -871,7 +871,6 @@ class EmailCleaner
 	 *
 	 * @param string $header Raw RFC822 header
 	 * @return string
-	 * @deprecated Use EmailCollector::extractMessageIdFromHeader()
 	 */
 	public static function extractMessageIdFromHeader($header)
 	{
@@ -884,7 +883,6 @@ class EmailCleaner
 	 * @param string $header Raw RFC822 header
 	 * @param string $fieldName Header field name
 	 * @return string
-	 * @deprecated Use EmailCollector::extractHeaderFieldValue()
 	 */
 	public static function extractHeaderFieldValue($header, $fieldName)
 	{
@@ -896,7 +894,6 @@ class EmailCleaner
 	 *
 	 * @param string $raw Raw References header
 	 * @return array<int,string>
-	 * @deprecated Use EmailCollector::extractHeaderMessageIds()
 	 */
 	public static function extractHeaderMessageIds($raw)
 	{
@@ -908,7 +905,6 @@ class EmailCleaner
 	 *
 	 * @param string $messageId Message identifier
 	 * @return string
-	 * @deprecated Use EmailCollector::normalizeMessageId()
 	 */
 	public static function normalizeMessageId($messageId)
 	{
@@ -920,7 +916,6 @@ class EmailCleaner
 	 *
 	 * @param array<int,string> $messageIds Message identifiers
 	 * @return array<int,string>
-	 * @deprecated Use EmailCollector::normalizeMessageIdList()
 	 */
 	public static function normalizeMessageIdList($messageIds)
 	{
@@ -938,7 +933,6 @@ class EmailCleaner
 	 * @param string $inReplyTo Direct parent identifier
 	 * @param array<int,string> $references Reference lineage
 	 * @return string
-	 * @deprecated Use EmailCollector::buildThreadKey()
 	 */
 	public static function buildThreadKey($messageId, $inReplyTo, $references)
 	{
@@ -956,7 +950,6 @@ class EmailCleaner
 	 * @param string $inReplyTo Direct parent identifier
 	 * @param array<int,string> $references Reference lineage
 	 * @return array<string,mixed>
-	 * @deprecated Use EmailCollector::buildMessageScopesBasic()
 	 */
 	public static function buildMessageScopesBasic($body, $subject = '', $from = '', $date = '', $messageId = '', $inReplyTo = '', $references = array())
 	{
@@ -969,7 +962,6 @@ class EmailCleaner
 	 * @param string $body Raw email body
 	 * @param int $maxBlocks Maximum blocks
 	 * @return array<int,array<string,mixed>>
-	 * @deprecated Use EmailCollector::extractQuotedMessageBlocksBasic()
 	 */
 	public static function extractQuotedMessageBlocksBasic($body, $maxBlocks = 16)
 	{
@@ -983,7 +975,6 @@ class EmailCleaner
 	 * @param string $body Raw email body
 	 * @param int $maxLen Maximum snippet length
 	 * @return string
-	 * @deprecated Use EmailCollector::extractQuotedThreadSnippetBasic()
 	 */
 	public static function extractQuotedThreadSnippetBasic($body, $maxLen = 1200)
 	{
@@ -996,7 +987,6 @@ class EmailCleaner
 	 * @param array<string,mixed> $handoff EmailCleaner handoff
 	 * @param array<int,array<string,mixed>> $layouts OCR results indexed by PDF attachment, in handoff order
 	 * @return array<string,mixed> Email metadata, citable sources and their locations
-	 * @deprecated Use EmailCollector::prepareReviewEvidence()
 	 */
 	public static function prepareReviewEvidence(array $handoff, array $layouts = array())
 	{
@@ -1009,7 +999,6 @@ class EmailCleaner
 	 * @param array<string,array<string,mixed>> $locations Word locations returned by prepareReviewEvidence
 	 * @param mixed $zones Proposed regions with a role and an ordered list of line keys or inclusive word ranges
 	 * @return array<int,array<string,mixed>> Verified regions with coordinates in thousandths of the page
-	 * @deprecated Use EmailCollector::getReviewedPdfZones()
 	 */
 	public static function getReviewedPdfZones(array $locations, $zones)
 	{
@@ -1021,7 +1010,6 @@ class EmailCleaner
 	 *
 	 * @param string $body Plain text or HTML email
 	 * @return string Escaped HTML suitable for the Agenda note filter
-	 * @deprecated Use EmailCollector::getReplyNoteHtml()
 	 */
 	public static function getReplyNoteHtml($body)
 	{
@@ -1033,7 +1021,6 @@ class EmailCleaner
 	 *
 	 * @param string $body Raw email body
 	 * @return string
-	 * @deprecated Use EmailCollector::extractReplyOnlyTextBasic()
 	 */
 	public static function extractReplyOnlyTextBasic($body)
 	{
