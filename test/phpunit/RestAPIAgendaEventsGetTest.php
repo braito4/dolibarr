@@ -140,7 +140,7 @@ class RestAPIAgendaEventsGetTest extends AbstractRestAPITest
 	{
 		$label = 'AgendaMail'.mt_rand();
 		$base = array('userownerid' => 1, 'type_code' => 'AC_OTH_AUTO', 'label' => $label, 'datep' => dol_now());
-		$envelope = array('email_from' => 'hotel@example.test', 'email_to' => 'buyer@example.test', 'email_subject' => 'Room availability');
+		$envelope = array('email_from' => 'supplier@example.test', 'email_to' => 'buyer@example.test', 'email_subject' => 'Delivery schedule');
 		$cases = array(
 			array(array('code' => 'AC_EMAIL_IN'), 'incoming'),
 			array(array('type_code' => 'AC_EMAIL_IN', 'code' => 'AC_OTH_AUTO'), 'incoming'),
@@ -150,7 +150,7 @@ class RestAPIAgendaEventsGetTest extends AbstractRestAPITest
 			array(array('type_code' => 'AC_EMAIL', 'percentage' => 100), 'outgoing'),
 			array($envelope, 'unknown'),
 			array(array('type_code' => 'AC_EMAIL', 'percentage' => 0) + $envelope, null),
-			array(array('email_msgid' => 'ctc:decision:19', 'email_subject' => 'Email confirmation'), null),
+			array(array('email_msgid' => 'workflow:decision:19', 'email_subject' => 'Email confirmation'), null),
 			array(array('type_code' => 'AC_TEL', 'note_private' => 'Call about the email') + $envelope, null),
 			array(array('code' => 'AC_ORDER_SUPPLIER_VALIDATE') + $envelope, null),
 		);
@@ -206,36 +206,84 @@ class RestAPIAgendaEventsGetTest extends AbstractRestAPITest
 		};
 		$rootMid = '<'.$tag.'-out@example.test>';
 		$childMid = '<'.$tag.'-in@example.test>';
-		$request = 'Solicitamos dos individuales';
+		$request = 'Please confirm both items';
 		try {
 			$parent = $save(array('code' => 'AC_EMAIL', 'email_msgid' => $rootMid, 'note_private' => $request));
 			$child = $save(array('code' => 'AC_EMAIL_IN', 'email_msgid' => $childMid, 'email_in_reply_to' => $rootMid,
-				'note_private' => "Sí, confirmadas\n\n> ".$request));
+				'note_private' => "Both items are confirmed\n\n> ".$request));
 			$event = $this->getUrl('agendaevents/'.$child, $tag)['content'];
 			$this->assertSame('incoming', $event['email_direction']);
-			$this->assertSame('Sí, confirmadas', $event['note_private']);
+			$this->assertSame('Both items are confirmed', $event['note_private']);
 			$this->assertEquals($parent, $event['fk_parent']);
 			$this->assertSame($rootMid, $event['email_in_reply_to']);
 			$this->assertSame($rootMid, $event['email_references']);
 			$this->assertSame($request, $this->getUrl('agendaevents/'.$parent, $tag)['content']['note_private']);
 
 			$next = $save(array('code' => 'AC_EMAIL', 'email_references' => $rootMid.' '.$childMid,
-				'note_private' => "Gracias\n> Sí, confirmadas"));
+				'note_private' => "Thank you\n> Both items are confirmed"));
 			$event = $this->getUrl('agendaevents/'.$next, $tag)['content'];
 			$this->assertEquals($child, $event['fk_parent']);
-			$this->assertSame('Gracias', $event['note_private']);
+			$this->assertSame('Thank you', $event['note_private']);
 			$this->assertSame($childMid, $event['email_in_reply_to']);
 			$this->assertSame($rootMid.' '.$childMid, $event['email_references']);
 
-			$generic = $save(array('email_in_reply_to' => $childMid, 'email_from' => 'hotel@example.test', 'email_msgid' => $tag.'-legacy@example.test',
-				'note_private' => "Lo revisamos\n> ".$request));
+			// A second outgoing reply branches from the same incoming email.
+			$second = $save(array('code' => 'AC_EMAIL', 'email_in_reply_to' => $childMid, 'note_private' => 'When will they ship?'));
+			$note = $save(array('type_code' => 'AC_TEL', 'fk_parent' => $child, 'note_private' => 'Call after the email'));
+			$received = $this->getUrl('agendaevents/'.$child, $tag)['content'];
+			$this->assertSame('Both items are confirmed', $received['note_private']);
+			$this->assertSame(array($second, $next), array_column($received['email_replies']['data'], 'id'));
+			$this->assertSame(array($child, $child), array_column($received['email_replies']['data'], 'fk_parent'));
+			$this->assertSame(array('outgoing', 'outgoing'), array_column($received['email_replies']['data'], 'email_direction'));
+			$this->assertSame(array('When will they ship?', 'Thank you'), array_column($received['email_replies']['data'], 'note_private'));
+			$this->assertNull($received['email_replies']['next_before_id']);
+			$root = $this->getUrl('agendaevents/'.$parent, $tag)['content'];
+			$this->assertSame(array($child), array_column($root['email_replies']['data'], 'id'));
+			$this->assertArrayNotHasKey('email_replies', $this->getUrl('agendaevents/'.$note, $tag)['content']);
+			$this->assertSame(array(), $this->getUrl('agendaevents/'.$second, $tag)['content']['email_replies']['data']);
+
+			// A later reply to the initial request is a sibling, even if References mentions a newer email.
+			$sibling = $save(array('code' => 'AC_EMAIL_IN', 'email_in_reply_to' => $rootMid,
+				'email_references' => $rootMid.' '.$childMid, 'note_private' => 'An update for the original request'));
+			$view = $this->getUrl('agendaevents/'.$second, $tag, 'GET', array('thread_view' => 'conversation'))['content']['email_thread'];
+			$this->assertSame($parent, $view['id']);
+			$this->assertSame(array($sibling, $child), array_column($view['replies'], 'id'));
+			$this->assertSame(array(), $view['replies'][0]['replies']);
+			$this->assertSame(array($second, $next), array_column($view['replies'][1]['replies'], 'id'));
+			$this->assertSame('When will they ship?', $view['replies'][1]['replies'][0]['note_private']);
+			$this->assertArrayNotHasKey('email_thread', $root);
+			$this->getUrl('agendaevents/'.$child, $tag, 'GET', array('thread_view' => 'invalid'), 400);
+
+			$ids = array($next, $second);
+			for ($i = 0; $i < 9; $i++) {
+				$ids[] = $save(array('code' => 'AC_EMAIL', 'email_in_reply_to' => $childMid, 'note_private' => 'Update '.$i));
+			}
+			$ids = array_reverse($ids);
+			$first = $this->getUrl('agendaevents/'.$child, $tag)['content']['email_replies'];
+			$this->assertSame(array_slice($ids, 0, 10), array_column($first['data'], 'id'));
+			$this->assertSame($ids[9], $first['next_before_id']);
+			$last = $this->getUrl('agendaevents/'.$child, $tag, 'GET', array('replies_before' => $first['next_before_id']))['content']['email_replies'];
+			$this->assertSame(array_slice($ids, 10), array_column($last['data'], 'id'));
+			$this->assertNull($last['next_before_id']);
+			$focused = $this->getUrl('agendaevents/'.$next, $tag, 'GET', array('thread_view' => 'conversation'))['content']['email_thread'];
+			$branch = $focused['replies'][1];
+			$this->assertContains($next, array_column($branch['replies'], 'id'));
+			$this->assertSame($first['next_before_id'], $branch['next_before_id']);
+			$older = $this->getUrl('agendaevents/'.$child, $tag, 'GET', array('thread_view' => 'branch', 'replies_before' => $branch['next_before_id']))['content']['email_thread'];
+			$this->assertSame($child, $older['id']);
+			$this->assertSame($parent, $older['fk_parent']);
+			$this->assertSame(array($next), array_column($older['replies'], 'id'));
+
+
+			$generic = $save(array('email_in_reply_to' => $childMid, 'email_from' => 'supplier@example.test', 'email_msgid' => $tag.'-legacy@example.test',
+				'note_private' => "We will check\n> ".$request));
 			$event = $this->getUrl('agendaevents/'.$generic, $tag)['content'];
 			$this->assertEquals($child, $event['fk_parent']);
 			$this->assertSame('unknown', $event['email_direction']);
-			$this->assertSame('Lo revisamos', $event['note_private']);
+			$this->assertSame('We will check', $event['note_private']);
 
 			$other = $save(array('code' => 'AC_EMAIL_IN', 'email_in_reply_to' => $rootMid,
-				'elementtype' => 'project', 'elementid' => 1, 'note_private' => "Sí\n> ".$request));
+				'elementtype' => 'project', 'elementid' => 1, 'note_private' => "Yes\n> ".$request));
 			$this->assertEquals(0, $this->getUrl('agendaevents/'.$other, $tag)['content']['fk_parent']);
 
 			$save(array('code' => 'AC_EMAIL', 'email_msgid' => $rootMid));
@@ -246,10 +294,10 @@ class RestAPIAgendaEventsGetTest extends AbstractRestAPITest
 			$this->assertEmpty($event['email_in_reply_to']);
 
 			$orphan = $save(array('code' => 'AC_EMAIL_IN', 'email_in_reply_to' => '<missing@example.test>', 'email_references' => $childMid,
-				'note_private' => "Lo revisamos\n> ".$request));
+				'note_private' => "We will check\n> ".$request));
 			$event = $this->getUrl('agendaevents/'.$orphan, $tag)['content'];
 			$this->assertEquals(0, $event['fk_parent']);
-			$this->assertSame('Lo revisamos', $event['note_private']);
+			$this->assertSame('We will check', $event['note_private']);
 		} finally {
 			foreach (array_reverse($created) as $id) {
 				$this->getUrl('agendaevents/'.$id, $tag.' cleanup', 'DELETE');

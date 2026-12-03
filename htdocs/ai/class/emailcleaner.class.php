@@ -1219,6 +1219,126 @@ class EmailCleaner
 	}
 
 	/**
+	 * Collect the author's text and the visible words in PDF attachments for a review of this email.
+	 *
+	 * @param array<string,mixed> $handoff EmailCleaner handoff
+	 * @param array<int,array<string,mixed>> $layouts OCR results indexed by PDF attachment, in handoff order
+	 * @return array<string,mixed> Email metadata, citable sources and their locations
+	 */
+	public static function prepareReviewEvidence(array $handoff, array $layouts = array())
+	{
+		if (($handoff['handoff_version'] ?? '') !== 'emailcleaner_v2' || empty($handoff['email']['message_id'])) {
+			throw new InvalidArgumentException('A native cleaner handoff with a message ID is required');
+		}
+		$sources = array();
+		$body = $handoff['conversation_context']['body_context'] ?? array();
+		$reply = array_key_exists('reply_only', $body) ? trim((string) $body['reply_only']) : null;
+		foreach ($handoff['relevant_text'] ?? array() as $part) {
+			if (($part['type'] ?? '') !== 'main_content' || !is_string($part['text'] ?? null)) {
+				continue;
+			}
+			// Earlier handoffs could include quoted history in main_content.
+			$text = $reply === null ? self::extractReplyOnlyTextBasic($part['text']) : $part['text'];
+			if (trim($text) !== '' && ($reply === null || strpos($reply, $text) !== false)) {
+				$sources['reply'.count($sources)] = $text;
+			}
+		}
+		if (!$sources && $reply !== null && $reply !== '') {
+			$sources['reply0'] = $reply;
+		}
+
+		$documents = array();
+		$locations = array();
+		$ocrPending = false;
+		foreach (array_values($handoff['pdf_attachments'] ?? array()) as $index => $attachment) {
+			$layout = $layouts[$index] ?? array('issues' => array('ocr_unavailable'), 'pages' => array());
+			$documents[] = array('name' => $attachment['name'] ?? '', 'sha256' => $attachment['sha256'] ?? '',
+				'page_count' => $layout['page_count'] ?? null, 'issues' => $layout['issues']);
+			$ocrPending = $ocrPending || !empty($layout['issues']);
+			foreach ($layout['pages'] as $page) {
+				foreach ($page['lines'] as $line => $words) {
+					if (!$words) {
+						continue;
+					}
+					$key = 'pdf'.($index + 1).'.p'.$page['page'].'.l'.($line + 1);
+					$sources[$key] = implode(' ', array_column($words, 0));
+					$locations[$key] = array('document' => $index, 'page' => $page['page'], 'words' => $words);
+				}
+			}
+		}
+		if (!$sources && !$documents) {
+			throw new InvalidArgumentException('Missing current reply');
+		}
+		$pdfPending = !empty($handoff['needs_pdf_linking']);
+		return array(
+			'email' => array_intersect_key($handoff['email'], array_flip(array('message_id', 'raw_hash', 'date', 'from', 'subject'))),
+			'sources' => $sources, 'pdf_documents' => $documents, 'pdf_locations' => $locations,
+			'ocr_pending' => $ocrPending || (!$documents && $pdfPending),
+			'review_cleaning' => !empty($handoff['needs_reprocessing']), 'pdf_pending' => $pdfPending,
+		);
+	}
+
+	/**
+	 * Resolve the words cited by a reviewer into text and a bounding box on one PDF page.
+	 *
+	 * @param array<string,array<string,mixed>> $locations Word locations returned by prepareReviewEvidence
+	 * @param mixed $zones Proposed regions with a role and an ordered list of line keys or inclusive word ranges
+	 * @return array<int,array<string,mixed>> Verified regions with coordinates in thousandths of the page
+	 */
+	public static function getReviewedPdfZones(array $locations, $zones)
+	{
+		if (!$locations && empty($zones)) {
+			return array();
+		}
+		if (!is_array($zones) || array_values($zones) !== $zones) {
+			throw new UnexpectedValueException('Expected PDF zone interpretations');
+		}
+		$result = array();
+		foreach ($zones as $zone) {
+			if (!is_string($zone['role'] ?? null) || trim($zone['role']) === '' || empty($zone['sources'])
+				|| !is_array($zone['sources']) || array_values($zone['sources']) !== $zone['sources']) {
+				throw new UnexpectedValueException('Invalid PDF zone');
+			}
+			$words = array();
+			$first = null;
+			foreach ($zone['sources'] as $span) {
+				$key = is_array($span) ? ($span['source'] ?? null) : $span;
+				$location = is_string($key) ? ($locations[$key] ?? null) : null;
+				if (empty($location['words']) || ($first && ($first['page'] !== $location['page'] || $first['document'] !== $location['document']))) {
+					throw new UnexpectedValueException('Invalid PDF zone source or page');
+				}
+				$first = $first ?? $location;
+				$selected = $location['words'];
+				if (is_array($span)) {
+					$start = $span['first'] ?? null;
+					$end = $span['last'] ?? null;
+					if (!is_int($start) || !is_int($end) || $start < 0 || $end < $start || $end >= count($selected)) {
+						throw new UnexpectedValueException('Invalid PDF word range');
+					}
+					$selected = array_slice($selected, $start, $end - $start + 1);
+				}
+				array_push($words, ...$selected);
+			}
+			$result[] = array('role' => $zone['role'], 'sources' => $zone['sources'], 'document' => $first['document'],
+				'page' => $first['page'], 'text' => implode(' ', array_column($words, 0)),
+				'bbox' => array(min(array_column($words, 1)), min(array_column($words, 2)), max(array_column($words, 3)), max(array_column($words, 4))));
+		}
+		return $result;
+	}
+
+	/**
+	 * Prepare the author's text for a rich-text Agenda note while preserving its line breaks.
+	 *
+	 * @param string $body Plain text or HTML email
+	 * @return string Escaped HTML suitable for the Agenda note filter
+	 */
+	public static function getReplyNoteHtml($body)
+	{
+		$text = self::extractReplyOnlyTextBasic($body);
+		return '<div>'.dol_nl2br(htmlspecialchars($text, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'), 1).'</div>';
+	}
+
+	/**
 	 * Extract reply-only part with a conservative separator strategy.
 	 *
 	 * @param string $body Raw email body

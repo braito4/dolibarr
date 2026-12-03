@@ -7335,6 +7335,20 @@ span.websitebuttonsitepreviewdisabled img, a.websitebuttonsitepreviewdisabled im
 }
 
 .agendacell { height: 60px; }
+
+.agenda-email-thread, .agenda-email-thread ul {
+	list-style: none;
+	margin: 0;
+	padding: 0;
+}
+.agenda-email-thread ul {
+	border-inline-start: 1px solid var(--colortextlink, currentColor);
+	margin-block-start: .5em;
+	padding-inline-start: clamp(.55em, 2vw, 1.4em);
+}
+.agenda-email-thread li + li {
+	margin-block-start: .75em;
+}
 table.cal_month    { border-spacing: 0px;  }
 table.cal_month td:first-child  { border-left: 0px; }
 table.cal_month td:last-child   { border-right: 0px; }

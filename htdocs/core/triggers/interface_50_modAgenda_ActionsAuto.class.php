@@ -1735,5 +1735,9 @@ class InterfaceActionsAuto extends DolibarrTriggers
 			$actioncomm->$field = empty($value) ? null : $value;
 		}
 		$actioncomm->fk_parent = (int) ($object->context['email_parent_event_id'] ?? 0);
+		if ($actioncomm->fk_parent && isset($object->context['email_reply_note'])) {
+			// A reply event stores the authored message. Attachments are linked separately.
+			$actioncomm->note_private = $object->context['email_reply_note'];
+		}
 	}
 }

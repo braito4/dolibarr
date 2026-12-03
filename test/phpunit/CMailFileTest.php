@@ -57,7 +57,7 @@ class CMailFileTest extends CommonClassTest
 		$conf->global->MAIN_MAIL_SENDMODE_STANDARD = 'mail';
 		try {
 			foreach (array('parent@example.test', '<parent@example.test>') as $parent) {
-				$mail = new CMailFile('Reply', 'hotel@example.test', 'agency@example.test', 'Body', array(), array(), array(), '', '', 0, 0,
+				$mail = new CMailFile('Reply', 'supplier@example.test', 'buyer@example.test', 'Body', array(), array(), array(), '', '', 0, 0,
 					'', '', 'sord42', '', 'standard', '', '', $parent, "<root@example.test>\r\n <parent@example.test>");
 				$headers = $mail->write_smtpheaders();
 				$this->assertMatchesRegularExpression('/^In-Reply-To: <parent@example\.test>\r?$/m', $headers);

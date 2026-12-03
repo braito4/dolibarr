@@ -231,28 +231,62 @@ class EmailCleanerTest extends CommonClassTest
 	}
 
 	/**
-	 * Preserve the hotel's own answers wherever it wrote them.
+	 * Preserve the author's own words, including replies between quoted questions.
 	 *
 	 * @return void
 	 */
 	public function testReplyTextExcludesQuotedRequests()
 	{
 		$cases = array(
-			array("Sí, confirmadas\r\n\r\n> Solicitamos dos individuales", 'Sí, confirmadas'),
-			array("> Solicitamos dos individuales", ''),
-			array("> ¿Dos individuales?\nSí.\n> ¿Con desayuno?\nSolo alojamiento.", "Sí.\nSolo alojamiento."),
-			array("El martes Ana escribió:\n> Solicitamos dos individuales\nSí, confirmadas", 'Sí, confirmadas'),
-			array('<div>Sí, confirmadas</div><div class="gmail_quote"><blockquote>Solicitud previa</blockquote></div>', 'Sí, confirmadas'),
-			array('<blockquote>Solicitud previa</blockquote><p>Sí, confirmadas</p>', 'Sí, confirmadas'),
-			array("<div>Dos.<br>\nSin desayuno.</div>", "Dos.\nSin desayuno."),
-			array('<div>Sí, confirmadas</div><div id="divRplyFwdMsg">De: Ana</div><div>Solicitud previa</div>', 'Sí, confirmadas'),
-			array("Sí, confirmadas\nDe: Ana\nEnviado: martes\nSolicitud previa", 'Sí, confirmadas'),
-			array("De: Santiago\nOfertamos dos individuales.", "De: Santiago\nOfertamos dos individuales."),
-			array(str_repeat('Habitación disponible. ', 300)."\n> Solicitud previa", trim(str_repeat('Habitación disponible. ', 300))),
+			array("Both items are confirmed\r\n\r\n> Please confirm both items", 'Both items are confirmed'),
+			array("> Please confirm both items", ''),
+			array("> Both items?\nYes.\n> Which day?\nFriday.", "Yes.\nFriday."),
+			array("On Tuesday, Renée wrote:\n> Please confirm both items\nBoth items are confirmed", 'Both items are confirmed'),
+			array('<div>Both items are confirmed</div><div class="gmail_quote"><blockquote>Previous request</blockquote></div>', 'Both items are confirmed'),
+			array('<blockquote>Previous request</blockquote><p>Both items are confirmed</p>', 'Both items are confirmed'),
+			array("<div>Two.<br>\nBy Friday.</div>", "Two.\nBy Friday."),
+			array('<div>Both items are confirmed</div><div id="divRplyFwdMsg">From: Ana</div><div>Previous request</div>', 'Both items are confirmed'),
+			array("Both items are confirmed\nFrom: Ana\nSent: Tuesday\nPrevious request", 'Both items are confirmed'),
+			array("From: Jordan\nWe can supply both items.", "From: Jordan\nWe can supply both items."),
+			array(str_repeat('Item available. ', 300)."\n> Previous request", trim(str_repeat('Item available. ', 300))),
 		);
 		foreach ($cases as $case) {
 			$this->assertSame($case[1], EmailCleaner::extractReplyOnlyTextBasic($case[0]));
 		}
+	}
+
+	/** @return void */
+	public function testReviewEvidenceUsesOnlyTheAuthoredReplyAndCitedPdfWords()
+	{
+		$handoff = array('handoff_version' => 'emailcleaner_v2', 'email' => array('message_id' => 'review@example.test'),
+			'relevant_text' => array(array('type' => 'main_content', 'text' => "Sent Friday.\n> When will it ship?")),
+			'conversation_context' => array('body_context' => array('reply_only' => 'Sent Friday.')),
+			'pdf_attachments' => array(array('name' => 'statement.pdf'), array('name' => 'pending.pdf')));
+		$words = array(array('Total', 10, 50, 60, 75), array('150', 72, 50, 104, 75));
+		$layout = array('page_count' => 2, 'issues' => array(), 'pages' => array(
+			array('page' => 1, 'lines' => array($words)), array('page' => 2, 'lines' => array($words))));
+		$input = EmailCleaner::prepareReviewEvidence($handoff, array($layout));
+		$this->assertSame('Sent Friday.', $input['sources']['reply0']);
+		$this->assertSame('Total 150', $input['sources']['pdf1.p1.l1']);
+		$this->assertTrue($input['ocr_pending']);
+		$this->assertSame(array('ocr_unavailable'), $input['pdf_documents'][1]['issues']);
+		$span = array('source' => 'pdf1.p1.l1', 'first' => 1, 'last' => 1);
+		$region = array('role' => 'Amount', 'sources' => array($span));
+		$zones = EmailCleaner::getReviewedPdfZones($input['pdf_locations'], array($region));
+		$this->assertSame('150', $zones[0]['text']);
+		$this->assertSame(array(72, 50, 104, 75), $zones[0]['bbox']);
+		foreach (array(array($span, 'pdf1.p2.l1'), array(array_merge($span, array('last' => 2)))) as $invalid) {
+			try {
+				EmailCleaner::getReviewedPdfZones($input['pdf_locations'], array(array('role' => 'Amount', 'sources' => $invalid)));
+				$this->fail('Invalid PDF region was accepted');
+			} catch (UnexpectedValueException $e) {
+				$this->assertStringContainsString('Invalid PDF', $e->getMessage());
+			}
+		}
+		$handoff['conversation_context']['body_context']['reply_only'] = null;
+		unset($handoff['pdf_attachments']);
+		$this->expectException(InvalidArgumentException::class);
+		EmailCleaner::prepareReviewEvidence($handoff);
 	}
 
 	/**

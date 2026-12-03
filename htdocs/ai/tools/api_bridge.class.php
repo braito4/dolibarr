@@ -1097,7 +1097,11 @@ class ToolApiBridge extends McpTool
 					]
 				],
 				'get' => [
-					'description' => "One event with its dates, owner, linked record and note. For email, note_private contains the recorded message. A reply stores the author's words. Read fk_parent to retrieve the previous event, and email_direction, email_subject, email_from and email_to to identify each message."
+					'description' => "One event with its dates, owner, linked record and note. For email, note_private contains the recorded message. A reply stores the author's words. fk_parent identifies the email being answered, even when newer emails exist. email_replies.data shows direct replies to this event, including outgoing replies. Each entry has its own id, datep, email_direction, email_subject, email_from, email_to and note_private. Pass email_replies.next_before_id as replies_before to continue. With thread_view, email_thread is a tree: every node has its own replies. Open a node with thread_view=branch if expanded is false or next_before_id is set.",
+					'params' => [
+						'replies_before' => 'Exclusive event ID cursor from the preceding page. Omit for the most recently recorded replies.',
+						'thread_view' => 'Use conversation to see the selected email with its ancestors and sibling branches, or branch to start at this event.'
+					]
 				]
 			]
 		];

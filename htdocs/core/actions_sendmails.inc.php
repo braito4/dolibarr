@@ -373,6 +373,16 @@ if (($action == 'send' || $action == 'relance') && !GETPOST('addfile') && !GETPO
 			}
 
 			$message = GETPOST('message', 'restricthtml');
+			if (!empty($mailReplyContext)) {
+				require_once DOL_DOCUMENT_ROOT.'/ai/class/emailcleaner.class.php';
+				$original = GETPOST('message', 'none', 2);
+				$original = is_string($original) ? $original : '';
+				$replyNote = EmailCleaner::getReplyNoteHtml($original);
+				// The HTML filter collapses line breaks in messages composed in the plain textarea.
+				if (strpbrk($original, "\r\n") !== false && !dol_textishtml($original) && strip_tags($original) === $original) {
+					$message = sanitizeVal('<div>'.dol_nl2br(htmlspecialchars($original, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'), 1).'</div>', 'restricthtml');
+				}
+			}
 			$subject = GETPOST('subject', 'restricthtml');
 
 			// Make a change into HTML code to allow to include images from medias directory with an external reabable URL.
@@ -445,10 +455,16 @@ if (($action == 'send' || $action == 'relance') && !GETPOST('addfile') && !GETPO
 
 			$subject = make_substitutions($subject, $substitutionarray);
 			$message = make_substitutions($message, $substitutionarray);
+			if (isset($replyNote)) {
+				$replyNote = make_substitutions($replyNote, $substitutionarray);
+			}
 
 			if (is_object($object) && method_exists($object, 'makeSubstitution')) {
 				$subject = $object->makeSubstitution($subject);
 				$message = $object->makeSubstitution($message);
+				if (isset($replyNote)) {
+					$replyNote = $object->makeSubstitution($replyNote);
+				}
 			}
 
 			// Send mail (substitutionarray must be done just before this)
@@ -493,6 +509,7 @@ if (($action == 'send' || $action == 'relance') && !GETPOST('addfile') && !GETPO
 						// TODO Fix this: Such properties does not exists on all objects
 						$object->context['email_msgid'] = $mailfile->msgid;
 						if (!empty($mailReplyContext)) {
+							$object->context['email_reply_note'] = sanitizeVal($replyNote, 'restricthtml');
 							$object->context['email_parent_event_id'] = $mailReplyContext['event_id'];
 							$object->context['email_in_reply_to'] = $mailReplyContext['in_reply_to'];
 							$object->context['email_references'] = $mailReplyContext['references'];

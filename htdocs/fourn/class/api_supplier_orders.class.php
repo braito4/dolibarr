@@ -2071,6 +2071,9 @@ class SupplierOrderMail
 		$fields = array('email_msgid' => $mail->msgid, 'email_subject' => $message['subject'],
 			'email_from' => $mail->addr_from, 'email_reply_to' => $mail->reply_to, 'email_to' => $mail->addr_to, 'email_tocc' => $mail->addr_cc, 'email_tobcc' => $mail->addr_bcc);
 		$order->context['email_parent_event_id'] = $message['reply_to_event_id'] ?? 0;
+		if (!empty($order->context['email_parent_event_id'])) {
+			$order->context['email_reply_note'] = $order->actionmsg;
+		}
 		$order->context['email_in_reply_to'] = $message['in_reply_to'] ?? '';
 		$order->context['email_references'] = $message['references'] ?? '';
 		$previousFields = get_object_vars($order);

@@ -63,16 +63,19 @@ class AgendaEvents extends DolibarrApi
 	 * Get agenda event
 	 *
 	 * Includes is_email and email_direction. The stored email subject, envelope and note_private
-	 * (message content as recorded) are available on the same event.
+	 * (message content as recorded) are available on the same event. email_replies contains a page of direct
+	 * replies visible to the caller. Pass thread_view=conversation for a nested tree or branch to continue from this event.
 	 *
 	 * @since	5.0.0	Initial implementation
 	 *
 	 * @param	int			$id			ID of Agenda Event to get
+	 * @param	int			$replies_before	Exclusive cursor from email_replies.next_before_id, zero for the newest replies {@min 0}
+	 * @param	string		$thread_view	Optional email tree: conversation (from its oldest accessible ancestor) or branch (from this event)
 	 * @return	Object					Object with cleaned properties
 	 *
 	 * @throws	RestException
 	 */
-	public function get($id)
+	public function get($id, $replies_before = 0, $thread_view = '')
 	{
 		if (!DolibarrApiAccess::$user->hasRight('agenda', 'myactions', 'read')) {
 			throw new RestException(403, "Insufficient rights to read an event");
@@ -100,8 +103,28 @@ class AgendaEvents extends DolibarrApi
 		if (!DolibarrApi::_checkAccessToResource('agenda', $this->actioncomm->id, 'actioncomm', '', 'fk_soc', 'id')) {
 			throw new RestException(403, 'Access not allowed for login '.DolibarrApiAccess::$user->login);
 		}
-		if ($this->actioncomm->is_email && $this->actioncomm->fk_parent) {
-			$this->actioncomm->loadEmailThread(DolibarrApiAccess::$user);
+		if ($this->actioncomm->is_email) {
+			if ($this->actioncomm->fk_parent && !$this->actioncomm->loadEmailThread(DolibarrApiAccess::$user)) {
+				$this->actioncomm->fk_parent = 0;
+			}
+			if ($replies_before < 0) {
+				throw new RestException(400, 'replies_before must be zero or a positive event ID');
+			}
+			$replies = $this->actioncomm->getEmailReplies(DolibarrApiAccess::$user, $replies_before);
+			if ($replies === false) {
+				throw new RestException(503, 'Error reading email replies');
+			}
+			$this->actioncomm->email_replies = $replies;
+			if ($thread_view !== '') {
+				if (!in_array($thread_view, array('conversation', 'branch'), true)) {
+					throw new RestException(400, 'thread_view must be conversation or branch');
+				}
+				$tree = $this->actioncomm->getEmailThread(DolibarrApiAccess::$user, $thread_view === 'branch', $replies_before);
+				if ($tree === false) {
+					throw new RestException(503, 'Error reading the email conversation');
+				}
+				$this->actioncomm->email_thread = $tree;
+			}
 		}
 		return $this->_cleanObjectDatas($this->actioncomm);
 	}
@@ -282,7 +305,7 @@ class AgendaEvents extends DolibarrApi
 		}
 
 		foreach ($request_data as $field => $value) {
-			if ($field === 'is_email' || $field === 'email_direction') {
+			if ($field === 'is_email' || $field === 'email_direction' || $field === 'email_replies' || $field === 'email_thread') {
 				continue;
 			}
 			if ($field === 'caller') {
@@ -373,7 +396,7 @@ class AgendaEvents extends DolibarrApi
 		}
 
 		foreach ($request_data as $field => $value) {
-			if ($field === 'is_email' || $field === 'email_direction') {
+			if ($field === 'is_email' || $field === 'email_direction' || $field === 'email_replies' || $field === 'email_thread') {
 				continue;
 			}
 			if ($field == 'id') {
@@ -490,9 +513,7 @@ class AgendaEvents extends DolibarrApi
 		$note = $data['note_private'] ?? ($data['note'] ?? null);
 		if (is_string($note) && $this->actioncomm->hasEmailReplyBody()) {
 			require_once DOL_DOCUMENT_ROOT.'/ai/class/emailcleaner.class.php';
-			$text = EmailCleaner::extractReplyOnlyTextBasic($note);
-			$html = '<div>'.dol_nl2br(htmlspecialchars($text, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'), 1).'</div>';
-			$this->actioncomm->note_private = parent::_checkValForAPI('note_private', $html, $this->actioncomm);
+			$this->actioncomm->note_private = parent::_checkValForAPI('note_private', EmailCleaner::getReplyNoteHtml($note), $this->actioncomm);
 		}
 	}
 
@@ -556,6 +577,12 @@ class AgendaEvents extends DolibarrApi
 		// phpcs:enable
 		$object = parent::_cleanObjectDatas($object);
 
+		if (!isset($object->email_replies)) {
+			unset($object->email_replies);
+		}
+		if (!isset($object->email_thread)) {
+			unset($object->email_thread);
+		}
 		unset($object->note); // already in note_private or note_public
 		unset($object->usermod);
 		unset($object->libelle);

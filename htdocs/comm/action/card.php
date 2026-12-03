@@ -2974,10 +2974,8 @@ if ($id > 0 && $action != 'create') {
 			}
 			print '</td></tr>';
 			if ($object->fk_parent) {
-				$parentEmail = new ActionComm($db);
-				if ($parentEmail->fetch($object->fk_parent) > 0
-					&& ($user->hasRight('agenda', 'allactions', 'read') || $parentEmail->userownerid == $user->id)
-					&& restrictedArea($user, 'agenda', $parentEmail, 'actioncomm&societe', 'myactions|allactions', 'fk_soc', 'id', 0, 1)) {
+				$parentEmail = $object->getEmailParent($user);
+				if ($parentEmail) {
 					print '<tr><td>'.$langs->trans('InReplyToEmail').'</td><td>'.$parentEmail->getNomUrl(1).' '.dol_escape_htmltag($parentEmail->email_subject).'</td></tr>';
 				}
 			}
@@ -2991,10 +2989,54 @@ if ($id > 0 && $action != 'create') {
 			}
 		}
 
-		// Description
-		print '<tr><td class="tdtop">'.$langs->trans("Description").'</td><td class="wordbreak sensiblehtmlcontent">';
-		print dol_string_onlythesehtmltags(dol_htmlentitiesbr($object->note_private));
-		print '</td></tr>';
+		// Message body and reply branches
+		if ($object->is_email) {
+			$beforeReply = max(0, GETPOSTINT('replies_before'));
+			$branch = GETPOST('thread_view', 'alpha') === 'branch';
+			$tree = $object->getEmailThread($user, $branch, $beforeReply);
+			print '<tr id="email-replies"><td class="tdtop">'.$langs->trans('EmailConversation').'</td><td class="wordbreak">';
+			if ($tree === false) {
+				dol_print_error($db, $object->error);
+			} else {
+				$cardUrl = DOL_URL_ROOT.'/comm/action/card.php?id=';
+				$directions = array('incoming' => 'ReceivedEmail', 'outgoing' => 'SentEmail', 'unknown' => 'Email');
+				$renderEmail = static function ($node) use (&$renderEmail, $object, $cardUrl, $directions, $langs) {
+					$id = $node['id'];
+					$selected = $id == $object->id ? ' aria-current="page" class="bold"' : '';
+					print '<li data-email-event="'.$id.'"><a'.$selected.' href="'.$cardUrl.$id.'#email-replies">'.dol_escape_htmltag($node['email_subject'] ?: '#'.$id).'</a>';
+					print ' <span class="opacitymedium">'.$langs->trans($directions[$node['email_direction']]).' &middot; '.dol_print_date($node['datep'], 'dayhour');
+					$addresses = implode(' → ', array_filter(array($node['email_from'], $node['email_to'])));
+					if ($addresses !== '') {
+						print ' &middot; '.dol_escape_htmltag($addresses);
+					}
+					print '</span><div class="sensiblehtmlcontent">'.dol_string_onlythesehtmltags(dol_htmlentitiesbr($node['note_private'])).'</div>';
+					if ($node['replies']) {
+						print '<ul>';
+						foreach ($node['replies'] as $reply) {
+							$renderEmail($reply);
+						}
+						print '</ul>';
+					}
+					if (!$node['expanded'] || $node['next_before_id']) {
+						$cursor = $node['next_before_id'] ? '&amp;replies_before='.$node['next_before_id'] : '';
+						$label = $node['next_before_id'] ? 'OlderEmailReplies' : 'OpenEmailBranch';
+						print '<a href="'.$cardUrl.$id.'&amp;thread_view=branch'.$cursor.'#email-replies">'.$langs->trans($label).'</a>';
+					}
+					print '</li>';
+				};
+				if ($branch || $beforeReply) {
+					print '<a href="'.$cardUrl.((int) $object->id).'#email-replies">'.$langs->trans('ShowEmailConversation').'</a>';
+				}
+				print '<ul class="agenda-email-thread">';
+				$renderEmail($tree);
+				print '</ul>';
+			}
+			print '</td></tr>';
+		} else {
+			print '<tr><td class="tdtop">'.$langs->trans("Description").'</td><td class="wordbreak sensiblehtmlcontent">';
+			print dol_string_onlythesehtmltags(dol_htmlentitiesbr($object->note_private));
+			print '</td></tr>';
+		}
 
 		// Other attributes
 		include DOL_DOCUMENT_ROOT.'/core/tpl/extrafields_view.tpl.php';

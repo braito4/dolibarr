@@ -350,6 +350,12 @@ class ActionComm extends CommonObject
 	/** @var ?string Recorded email direction (incoming, outgoing, unknown), or null for other events */
 	public $email_direction;
 
+	/** @var ?array{data:array<int,array<string,mixed>>,next_before_id:?int} Direct replies loaded for an individual Agenda API read */
+	public $email_replies;
+
+	/** @var ?array<string,mixed> Conversation tree requested on an individual Agenda API read */
+	public $email_thread;
+
 	/**
 	 * @var string Email from
 	 */
@@ -1073,7 +1079,7 @@ class ActionComm extends CommonObject
 		}
 		if ($actor) {
 			$selected = new self($this->db);
-			if ($selected->fetch($parent->id, '', '', '', 0) <= 0 || !$selected->canReadEmailParent($actor)) {
+			if ($selected->fetch($parent->id, '', '', '', 0) <= 0 || !$selected->canReadEmailEvent($actor)) {
 				return 0;
 			}
 		}
@@ -1103,45 +1109,228 @@ class ActionComm extends CommonObject
 	 * @param User $actor Acting user
 	 * @return bool Whether the user may read this particular Agenda event
 	 */
-	private function canReadEmailParent($actor)
+	private function canReadEmailEvent($actor)
 	{
 		return $actor->hasRight('agenda', 'myactions', 'read')
 			&& ($actor->hasRight('agenda', 'allactions', 'read') || $this->userownerid == $actor->id)
-			&& restrictedArea($actor, 'agenda', $this, 'actioncomm&societe', 'myactions|allactions', 'fk_soc', 'id', 0, 1);
+			&& restrictedArea($actor, 'agenda', $this, 'actioncomm&societe', 'myactions|allactions', 'fk_soc', 'id', 0, 1, 'read');
+	}
+
+	/**
+	 * @param ActionComm $event Potential parent or reply
+	 * @return bool Whether both belong to the same correspondence
+	 */
+	private function sharesEmailContext($event)
+	{
+		return $event->is_email && (int) $event->entity === (int) $this->entity
+			&& (int) $event->socid === (int) $this->socid && (string) $event->elementtype === (string) $this->elementtype
+			&& (int) $event->elementid === (int) $this->elementid
+			&& ($this->socid || $this->elementid || (int) $event->userownerid === (int) $this->userownerid);
+	}
+
+	/**
+	 * Return direct replies, most recently recorded first. The cursor identifies the last
+	 * visible reply on this page. Each message body comes from its own Agenda event.
+	 *
+	 * @param User $actor User reading the parent
+	 * @param int $beforeId Exclusive event ID cursor, zero for the first page
+	 * @return array{data:array<int,array<string,mixed>>,next_before_id:?int}|false Page or false on database error
+	 */
+	public function getEmailReplies(User $actor, $beforeId = 0)
+	{
+		$page = $this->fetchEmailReplyPage($actor, $beforeId, 10);
+		if ($page !== false) {
+			foreach ($page['data'] as $index => $event) {
+				$page['data'][$index] = $event->getEmailThreadEntry();
+			}
+		}
+		return $page;
+	}
+
+	/**
+	 * @return array<string,mixed> Message fields shared by the direct replies and conversation views
+	 */
+	private function getEmailThreadEntry()
+	{
+		return array('id' => (int) $this->id, 'fk_parent' => (int) $this->fk_parent, 'datep' => $this->datep,
+			'email_direction' => $this->email_direction, 'email_subject' => $this->email_subject, 'email_from' => $this->email_from,
+			'email_to' => $this->email_to, 'email_msgid' => $this->email_msgid, 'note_private' => $this->note_private);
+	}
+
+	/**
+	 * @param User $actor User reading the parent
+	 * @param int $beforeId Exclusive cursor, zero for the first page
+	 * @param int $limit Maximum number of visible children
+	 * @return array{data:array<int,ActionComm>,next_before_id:?int}|false Page or false on database error
+	 */
+	private function fetchEmailReplyPage(User $actor, $beforeId, $limit)
+	{
+		$page = array('data' => array(), 'next_before_id' => null);
+		if (!$this->id || !$this->is_email || !$this->canReadEmailEvent($actor)) {
+			return $page;
+		}
+		$sql = "SELECT a.id FROM ".MAIN_DB_PREFIX."actioncomm a";
+		$sql .= " LEFT JOIN ".MAIN_DB_PREFIX."c_actioncomm c ON c.id=a.fk_action";
+		$sql .= " WHERE a.fk_parent=".((int) $this->id)." AND a.id<>".((int) $this->id)." AND a.entity=".((int) $this->entity);
+		$sql .= " AND COALESCE(a.fk_element,0)=".((int) $this->elementid)." AND COALESCE(a.elementtype,'')='".$this->db->escape((string) $this->elementtype)."'";
+		$sql .= " AND COALESCE(a.fk_soc,0)=".((int) $this->socid)." AND ".self::getEmailDirectionSql('a')." IS NOT NULL";
+		if (!$this->elementid && !$this->socid) {
+			$sql .= " AND a.fk_user_action=".((int) $this->userownerid);
+		} elseif (!$actor->hasRight('agenda', 'allactions', 'read')) {
+			$sql .= " AND a.fk_user_action=".((int) $actor->id);
+		}
+		do {
+			$batch = $sql.($beforeId ? " AND a.id<".((int) $beforeId) : '')." ORDER BY a.id DESC".$this->db->plimit($limit + 1);
+			$res = $this->db->query($batch);
+			if (!$res) {
+				$this->error = $this->db->lasterror();
+				return false;
+			}
+			$num = $this->db->num_rows($res);
+			while ($row = $this->db->fetch_object($res)) {
+				$beforeId = (int) $row->id;
+				$reply = new self($this->db);
+				$result = $reply->fetch($beforeId, '', '', '', 0);
+				if ($result < 0) {
+					$this->error = $reply->error;
+					$this->db->free($res);
+					return false;
+				}
+				if (!$result || $reply->fk_parent != $this->id || !$this->sharesEmailContext($reply) || !$reply->canReadEmailEvent($actor)) {
+					continue;
+				}
+				if (count($page['data']) === $limit) {
+					$page['next_before_id'] = (int) $page['data'][$limit - 1]->id;
+					break;
+				}
+				$page['data'][] = $reply;
+			}
+			$this->db->free($res);
+		} while ($num > $limit && $page['next_before_id'] === null);
+		return $page;
+	}
+
+	/**
+	 * @param User $actor User reading this email
+	 * @return ?ActionComm Immediate parent visible in the same correspondence
+	 */
+	public function getEmailParent(User $actor)
+	{
+		if (!$this->fk_parent || $this->fk_parent == $this->id || !$this->is_email || !$this->canReadEmailEvent($actor)) {
+			return null;
+		}
+		$parent = new self($this->db);
+		return $parent->fetch($this->fk_parent, '', '', '', 0) > 0 && $this->sharesEmailContext($parent) && $parent->canReadEmailEvent($actor) ? $parent : null;
+	}
+
+	/**
+	 * Walk from this email towards the root, stopping at an inaccessible or repeated event.
+	 *
+	 * @param User $actor User reading this email
+	 * @return ActionComm[] Accessible ancestors, immediate parent first
+	 */
+	private function getEmailAncestors(User $actor)
+	{
+		$ancestors = array();
+		$seen = array((int) $this->id => true);
+		$event = $this;
+		while ($event->fk_parent && !isset($seen[$event->fk_parent]) && count($ancestors) < 20) {
+			$event = $event->getEmailParent($actor);
+			if (!$event) {
+				break;
+			}
+			$ancestors[] = $event;
+			$seen[$event->id] = true;
+		}
+		return $ancestors;
+	}
+
+	/**
+	 * Build a bounded tree from the oldest accessible ancestor or from this event.
+	 * Seed the path to the selected email so it remains visible on a busy branch.
+	 *
+	 * @param User $actor User reading the conversation
+	 * @param bool $branch Start at the selected email
+	 * @param int $beforeId Exclusive cursor for replies to the selected email
+	 * @return array<string,mixed>|false Root with nested replies, or false on database error or missing access
+	 */
+	public function getEmailThread(User $actor, $branch = false, $beforeId = 0)
+	{
+		if (!$this->is_email || !$this->canReadEmailEvent($actor)) {
+			return false;
+		}
+		$events = array_merge(array($this), $branch ? array() : $this->getEmailAncestors($actor));
+		$root = end($events);
+		$nodes = array();
+		$children = array();
+		foreach ($events as $index => $event) {
+			$nodes[$event->id] = $event->getEmailThreadEntry() + array('expanded' => false, 'next_before_id' => null);
+			if ($index > 0) {
+				$childId = (int) $events[$index - 1]->id;
+				$children[$event->id][$childId] = $childId;
+			}
+		}
+		// Bound work per request. A deferred branch can always be opened as its own root.
+		for ($index = 0; isset($events[$index]); $index++) {
+			$remaining = 50 - count($nodes);
+			if ($remaining <= 0) {
+				break;
+			}
+			$event = $events[$index];
+			$cursor = $event->id == $this->id ? $beforeId : 0;
+			$page = $event->fetchEmailReplyPage($actor, $cursor, min(10, $remaining));
+			if ($page === false) {
+				$this->error = $event->error;
+				return false;
+			}
+			$nodes[$event->id]['expanded'] = true;
+			$nodes[$event->id]['next_before_id'] = $page['next_before_id'];
+			foreach ($page['data'] as $child) {
+				if (!isset($nodes[$child->id])) {
+					$children[$event->id][$child->id] = (int) $child->id;
+					$nodes[$child->id] = $child->getEmailThreadEntry() + array('expanded' => false, 'next_before_id' => null);
+					$events[] = $child;
+				}
+			}
+		}
+		// A focused branch may point back to a visible parent outside this view.
+		if (!$branch || !$root->getEmailParent($actor)) {
+			$nodes[$root->id]['fk_parent'] = 0;
+		}
+		$build = static function ($id) use (&$build, &$nodes, &$children) {
+			$node = $nodes[$id];
+			$ids = $children[$id] ?? array();
+			krsort($ids, SORT_NUMERIC);
+			$node['replies'] = array_map($build, array_values($ids));
+			return $node;
+		};
+		return $build($root->id);
 	}
 
 	/**
 	 * Rebuild transport headers from the accessible chain of Agenda events.
 	 *
 	 * @param User $actor Acting user
-	 * @return void
+	 * @return bool Whether the direct parent was visible
 	 */
 	public function loadEmailThread($actor)
 	{
 		require_once DOL_DOCUMENT_ROOT.'/core/class/CMailFile.class.php';
 		$this->email_in_reply_to = '';
 		$this->email_references = '';
-		$seen = array((int) $this->id => true);
 		$references = array();
-		$id = $this->fk_parent;
-		while ($id && !isset($seen[$id]) && count($seen) <= 20) {
-			$seen[$id] = true;
-			$parent = new self($this->db);
-			if ($parent->fetch($id, '', '', '', 0) <= 0 || !$parent->is_email || $parent->entity != $this->entity
-				|| (int) $parent->socid !== (int) $this->socid || $parent->elementtype !== $this->elementtype
-				|| (int) $parent->elementid !== (int) $this->elementid || !$parent->canReadEmailParent($actor)) {
-				break;
-			}
+		$ancestors = $this->getEmailAncestors($actor);
+		foreach ($ancestors as $index => $parent) {
 			$messageId = CMailFile::normalizeMessageId($parent->email_msgid);
-			if ($id == $this->fk_parent) {
+			if ($index === 0) {
 				$this->email_in_reply_to = $messageId;
 			}
 			if ($messageId !== '') {
 				$references[] = $messageId;
 			}
-			$id = $parent->fk_parent;
 		}
 		$this->email_references = CMailFile::normalizeReferences(implode(' ', array_reverse($references)));
+		return !empty($ancestors);
 	}
 
 	/**
@@ -1346,6 +1535,8 @@ class ActionComm extends CommonObject
 
 				//email information
 				$this->fk_parent = (int) $obj->fk_parent;
+				$this->email_replies = null;
+				$this->email_thread = null;
 				$this->email_reply_to = $obj->email_reply_to;
 				$this->email_in_reply_to = '';
 				$this->email_references = '';
