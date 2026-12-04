@@ -165,6 +165,18 @@ class RestAPISupplierOrderTest extends AbstractRestAPITest
 	}
 
 	/**
+	 * A JSON object must reach the email endpoint before it checks the order.
+	 *
+	 * @return void
+	 */
+	public function testEmailEndpointsAcceptJsonBodies()
+	{
+		$message = array('subject' => 'Order update', 'body' => 'Please confirm the service dates.');
+		$this->getUrl('supplierorders/99999999/emails/prepare', __METHOD__, 'POST', $message, 404);
+		$this->getUrl('supplierorders/99999999/emails/send', __METHOD__, 'POST', array('message' => $message, 'expected_hash' => str_repeat('0', 64)), 404);
+	}
+
+	/**
 	 * testRestSupplierOrderMakeOrder
 	 *
 	 * @return int	Id of the ordered supplier order

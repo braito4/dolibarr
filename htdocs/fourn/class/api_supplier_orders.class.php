@@ -151,7 +151,9 @@ class SupplierOrders extends DolibarrApi
 	 * never attach files automatically. PDF generation is a separate explicit document action.
 	 *
 	 * @param int $id Supplier order ID
-	 * @param array<string,mixed> $request_data Message fields
+	 * @param array $request_data Message fields
+	 * @phan-param ?array<string,mixed> $request_data
+	 * @phpstan-param ?array<string,mixed> $request_data
 	 * @return array<string,mixed> Message preview and comparison fingerprint
 	 * @url POST {id}/emails/prepare
 	 * @throws RestException
@@ -174,7 +176,9 @@ class SupplierOrders extends DolibarrApi
 	 * Transport acceptance is not proof of delivery. No order status is changed.
 	 *
 	 * @param int $id Supplier order ID
-	 * @param array<string,mixed> $request_data Object containing message and expected_hash
+	 * @param array $request_data Object containing message and expected_hash
+	 * @phan-param ?array<string,mixed> $request_data
+	 * @phpstan-param ?array<string,mixed> $request_data
 	 * @return array<string,mixed> Transport result
 	 * @url POST {id}/emails/send
 	 * @throws RestException
@@ -2007,7 +2011,7 @@ class SupplierOrderMail
 	/**
 	 * @param CommandeFournisseur $order Order
 	 * @param mixed $eventId Previous order email event
-	 * @return array Validated thread and default recipients
+	 * @return array<string,mixed> Validated thread and default recipients
 	 */
 	protected function replyContext($order, $eventId)
 	{
