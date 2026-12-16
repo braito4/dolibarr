@@ -226,23 +226,161 @@ class EmailCollectorTest extends CommonClassTest
 				$event->datep = dol_now();
 				$event->label = 'Collected message';
 				$event->email_msgid = '<'.$mid.'>';
+				if ($i === 1) {
+					$event->extraparams = array('email_parent_event_id' => (string) $ids[0]);
+				}
 				$ids[] = $event->create($user);
 				$this->assertGreaterThan(0, $event->id);
-				if ($i === 1) {
-					$this->assertGreaterThan(0, $event->setValueFrom('fk_parent', $ids[0], '', null, 'int', 'id', 'none'));
-				}
 				$t = $collector->getCollectedThreadContext($thread, $user, 0, '', 0);
 				$this->assertSame($i > 0 ? $ids[1] : null, $t['event_id']);
 				$this->assertSame($i === 2 ? null : $ids[0], $t['parent_event_id']);
 				$other = $collector->getCollectedThreadContext($thread, $user, 0, 'project', 42);
 				$this->assertSame(null, $other['parent_event_id']);
 				$this->assertSame(null, $other['event_id']);
+				$project = $collector->getCollectedThreadContext($thread, $user, 0, '', 0, 42);
+				$this->assertNull($project['event_id']);
+				$this->assertNull($project['parent_event_id']);
 				$hidden = $collector->getCollectedThreadContext($thread, new User($db), 0, '', 0);
 				$this->assertSame(null, $hidden['event_id']);
 				$this->assertSame(null, $hidden['parent_event_id']);
 			}
 		} finally {
 			$db->rollback();
+		}
+	}
+
+	/**
+	 * Two discussions about one proposal. The last reply concerns a product, even though
+	 * the latest message asks for approval of the entire proposal.
+	 *
+	 * @return void
+	 */
+	public function testCollectDirectRepliesWithoutChangingAgendaRecurrence()
+	{
+		global $conf, $db, $user;
+		if (!function_exists('imap_open')) {
+			$this->markTestSkipped('Requires the native IMAP extension');
+		}
+
+		require_once DOL_DOCUMENT_ROOT.'/comm/propal/class/propal.class.php';
+		$oldconf = $conf;
+		$conf = clone $this->savconf;
+		$conf->global = clone $conf->global;
+		$conf->global->MAIN_IMAP_USE_PHPIMAP = 0;
+		$conf->global->MAIL_DISABLE_UTF7_ENCODE_OF_DIR = 1;
+		$conf->global->EMAILCOLLECTOR_MAX_EMAIL_SIZE = 0;
+		$db->begin();
+		try {
+			$customer = new Societe($db);
+			$customer->name = uniqid('Proposal test ');
+			$customer->client = 1;
+			$this->assertGreaterThan(0, $customer->create($user), $customer->errorsToString());
+			$proposal = new Propal($db);
+			$proposal->socid = $customer->id;
+			$proposal->date = dol_now();
+			$this->assertGreaterThan(0, $proposal->create($user), $proposal->errorsToString());
+
+			$tag = uniqid('proposal-');
+			$parents = array(1 => 0, 2 => 1, 3 => 2, 4 => 0, 5 => 4, 6 => 1, 7 => 5);
+			$texts = array(
+				1 => 'Here is quotation Q-42.',
+				2 => 'Can you extend it until Friday?',
+				3 => 'Yes, it is valid until Friday.',
+				4 => 'Is the desk on line 3 available in oak?',
+				5 => 'Shall I change line 3 to oak?',
+				6 => 'Do you approve the full quotation?',
+				7 => 'Yes, please.',
+			);
+			$messages = array();
+			foreach ($parents as $number => $parent) {
+				$headers = array(
+					'From sender@example.test Mon Jan  1 10:00:0'.$number.' 2001',
+					'Date: Mon, 1 Jan 2001 10:00:0'.$number.' +0000',
+					'From: sender@example.test',
+					'To: sales+pro'.$proposal->id.'@example.test',
+					'Subject: Proposal Q-42',
+					'Message-ID: <'.$tag.$number.'@example.test>',
+				);
+				if ($number === 3) {
+					$headers[] = 'References: <'.$tag.'1@example.test> <'.$tag.'2@example.test>';
+				} elseif ($parent) {
+					$headers[] = 'In-Reply-To: <'.$tag.$parent.'@example.test>';
+				}
+				$headers[] = 'Content-Type: text/plain; charset=UTF-8';
+				$body = $texts[$number].($parent ? "\n> ".$texts[$parent] : '');
+				$messages[] = implode("\n", $headers)."\n\n".$body."\n\n";
+			}
+
+			$ids = array();
+			for ($pass = 0; $pass < 2; $pass++) {
+				$file = tmpfile();
+				fwrite($file, implode('', $messages));
+				fflush($file);
+				$metadata = stream_get_meta_data($file);
+				$mailbox = @imap_open($metadata['uri'], '', '', OP_READONLY);
+				if (!$mailbox) {
+					imap_errors();
+					$this->markTestSkipped('Requires a local mbox driver');
+				}
+				imap_close($mailbox);
+
+				$collector = $this->getMockBuilder(EmailCollector::class)->setConstructorArgs(array($db))
+					->setMethods(array('getConnectStringIMAP', 'fetchFilters', 'fetchActions', 'update'))->getMock();
+				$collector->method('getConnectStringIMAP')->willReturn('');
+				$collector->host = 'local';
+				$collector->login = 'test';
+				$collector->password = '';
+				$collector->source_directory = $metadata['uri'];
+				$collector->maxemailpercollect = count($messages);
+				$collector->filters = array(array('type' => 'unseen', 'status' => 1, 'rulevalue' => ''));
+				$collector->actions = array(array('type' => 'recordevent', 'status' => 1, 'actionparam' => ''));
+				$result = $collector->doCollectOneCollector();
+				fclose($file);
+				$this->assertGreaterThanOrEqual(0, $result, $collector->errorsToString());
+
+				$sql = "SELECT id, email_msgid, fk_parent, fk_soc, fk_element, elementtype, extraparams, note FROM ".$db->prefix()."actioncomm";
+				$sql .= " WHERE entity = ".((int) $conf->entity)." AND email_msgid LIKE '".$db->escape($tag)."%' ORDER BY id";
+				$resql = $db->query($sql);
+				$this->assertEquals(count($parents), $db->num_rows($resql));
+				foreach ($parents as $number => $parent) {
+					$row = $db->fetch_object($resql);
+					$this->assertSame($tag.$number.'@example.test', $row->email_msgid);
+					$this->assertEquals(0, $row->fk_parent);
+					$this->assertEquals($customer->id, $row->fk_soc);
+					$this->assertEquals($proposal->id, $row->fk_element);
+					$this->assertSame('propal', $row->elementtype);
+					$params = json_decode((string) $row->extraparams, true);
+					$this->assertEquals($parent ? $ids[$parent] : 0, $params['email_parent_event_id'] ?? 0);
+					$this->assertStringContainsString($texts[$number], $row->note);
+					if ($parent) {
+						$this->assertStringContainsString($texts[$parent], $row->note);
+					}
+					if ($pass === 0) {
+						$ids[$number] = (int) $row->id;
+					} else {
+						$this->assertEquals($ids[$number], $row->id);
+					}
+				}
+				$db->free($resql);
+			}
+
+			$headers = "Message-ID: <".$tag."7@example.test>\nIn-Reply-To: <".$tag."5@example.test>";
+			$thread = EmailCollector::getThreadingFromHeader($headers);
+			$context = $collector->getCollectedThreadContext($thread, $user, (int) $customer->id, 'propal', (int) $proposal->id);
+			$this->assertSame($ids[7], $context['event_id']);
+			$this->assertSame($ids[5], $context['parent_event_id']);
+			$unrelated = $collector->getCollectedThreadContext($thread, $user, (int) $customer->id, 'propal', $proposal->id + 1);
+			$this->assertNull($unrelated['parent_event_id']);
+			$this->assertNull($unrelated['event_id']);
+			$unrelated = $collector->getCollectedThreadContext($thread, $user, $customer->id + 1, 'propal', (int) $proposal->id);
+			$this->assertNull($unrelated['parent_event_id']);
+			$this->assertNull($unrelated['event_id']);
+			$other = str_replace('5@example.test', '6@example.test', $headers);
+			$context = $collector->getCollectedThreadContext(EmailCollector::getThreadingFromHeader($other), $user, (int) $customer->id, 'propal', (int) $proposal->id);
+			$this->assertNull($context['parent_event_id']);
+		} finally {
+			$db->rollback();
+			$conf = $oldconf;
 		}
 	}
 
